@@ -273,6 +273,37 @@ def results_zip(state: str, stamp: float) -> bytes:
     return compute.zip_folder(an.state_dir(state))
 
 
+# ------------------------------------------------------------- basemap
+# Satellite imagery (Esri World Imagery tiles, fetched by the visitor's browser) and the outlines of the
+# U.S. states (Census cartographic boundaries via us-atlas, simplified; app/assets/us_states.geojson).
+_SATELLITE_TILES = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
+
+
+@st.cache_data(show_spinner=False)
+def us_states_geojson() -> dict:
+    import json
+    return json.loads((Path(__file__).parent / "assets" / "us_states.geojson").read_text(encoding="utf-8"))
+
+
+def apply_basemap(fig, satellite: bool, show_states: bool) -> None:
+    """Add the chosen background under the county layer."""
+    layers = []
+    if satellite:
+        layers.append(dict(sourcetype="raster", source=[_SATELLITE_TILES], below="traces",
+                           sourceattribution="Imagery: Esri, Maxar, Earthstar Geographics"))
+    if show_states:
+        geo = us_states_geojson()
+        if not satellite:                  # on a plain map the other states get a light fill for context
+            layers.append(dict(sourcetype="geojson", source=geo, type="fill", below="traces",
+                               color="#dde4ea", opacity=1.0))
+        layers.append(dict(sourcetype="geojson", source=geo, type="line", below="traces",
+                           color="#ffffff" if satellite else "#7d8b99", line=dict(width=1.2), opacity=0.95))
+    if layers:
+        fig.update_layout(map_layers=layers)
+    if satellite:
+        fig.update_traces(marker_line_color="rgba(255,255,255,0.8)", marker_line_width=0.6, selector=dict(type="choroplethmap"))
+
+
 # ------------------------------------------------------------- page
 # The title names the selected state, so it is filled in once the state control below has been read.
 hero = st.container()
@@ -356,6 +387,12 @@ with tab_map:
         view_help = "**Values** \u2014 the raw indicator value itself, shaded continuously."
     with c3:
         view = st.radio("Map shows", view_opts, horizontal=True, help=view_help)
+    t0, t1, _t2 = st.columns([2.3, 2.1, 4.9])
+    with t0:
+        satellite = st.toggle("Satellite imagery", key="satellite")
+    with t1:
+        show_states = st.toggle("U.S. states in background", key="show_states")
+    fill = 0.55 if satellite else 0.85          # see the imagery through the counties
 
     # A state with too few counties for cluster tests gets a title that does not promise any.
     show_hero("Where do counties cluster?" if D["full"] else "County indicators")
@@ -445,11 +482,11 @@ with tab_map:
         hover_eg = {**hover, "Grade": True}
         fig = px.choropleth_map(
             sub, color="Grade", color_discrete_map=an.GRADE_COLORS, category_orders={"Grade": an.GRADE_ORDER},
-            hover_data=hover_eg, opacity=0.85, **map_kwargs)
+            hover_data=hover_eg, opacity=fill, **map_kwargs)
     elif view == "Values":
         fig = px.choropleth_map(
             sub, color="value", color_continuous_scale="Viridis", hover_data=hover,
-            opacity=0.8, labels={"value": LABEL[indicator]}, **map_kwargs)
+            opacity=fill, labels={"value": LABEL[indicator]}, **map_kwargs)
         fig.update_coloraxes(colorbar=dict(orientation="h", yanchor="top", y=-0.02, ypad=6, thickness=12, len=0.6,
                                            title=dict(text=""), **({"tickformat": ".0%"} if IS_RATE[indicator] else {})))
         if sub["value"].nunique() < 2:          # a single county (District of Columbia): no scale to show
@@ -459,10 +496,11 @@ with tab_map:
         hover["Cluster"] = True
         fig = px.choropleth_map(
             sub, color="Cluster", color_discrete_map=an.CLUSTER_COLORS, category_orders={"Cluster": an.CLUSTER_ORDER},
-            hover_data=hover, opacity=0.85, **map_kwargs)
+            hover_data=hover, opacity=fill, **map_kwargs)
     map_layout = dict(margin=dict(l=0, r=0, t=0, b=MAP_FOOT), height=MAP_HEIGHT,
                       legend=dict(orientation="h", yanchor="top", y=-0.02, x=0))
     fig.update_layout(**map_layout)
+    apply_basemap(fig, satellite, show_states)
     st.markdown(f'<div class="fa-map-title">{LABEL[indicator]}, {window(year)}</div>', unsafe_allow_html=True)
     st.plotly_chart(fig, width="stretch")
 
@@ -491,8 +529,9 @@ with tab_map:
                 bvfig = px.choropleth_map(
                     bv_sub, color="Cluster", color_discrete_map=an.CLUSTER_COLORS,
                     category_orders={"Cluster": an.CLUSTER_ORDER},
-                    hover_data={"GEOID": False, "cluster_fdr": True}, opacity=0.85, **map_kwargs)
+                    hover_data={"GEOID": False, "cluster_fdr": True}, opacity=fill, **map_kwargs)
                 bvfig.update_layout(**map_layout)      # same frame as the main map, so the same view fits
+                apply_basemap(bvfig, satellite, show_states)
                 st.plotly_chart(bvfig, width="stretch")
                 st.caption(
                     "Each county's *focal* indicator value is compared against its neighbours' *lagged* indicator value. "
