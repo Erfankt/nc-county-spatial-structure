@@ -1,7 +1,8 @@
-"""NC County Spatial Structure explorer.
+"""County Spatial Structure explorer.
 
-Reads the result files written by the R pipeline (app/data/) and lets you explore where North Carolina
-counties cluster, how that changed between ACS windows, and how much of it survives ACS sampling error.
+Reads the result files written by the R pipeline (app/data/<ST>/, one folder per state) and lets you
+explore where a state's counties cluster, how that changed between ACS windows, and how much of it
+survives multiple-testing correction and ACS sampling error.
 Run locally:  streamlit run app/streamlit_app.py
 """
 from __future__ import annotations
@@ -23,7 +24,7 @@ import streamlit as st
 
 import analysis as an
 
-st.set_page_config(page_title="NC County Spatial Structure", page_icon="\U0001f9ed", layout="wide")
+st.set_page_config(page_title="County Spatial Structure", page_icon="\U0001f9ed", layout="wide")
 
 
 # -------------------------------------------------------------- theme ("Field Atlas")
@@ -142,72 +143,87 @@ pio.templates.default = "fieldatlas"
 
 
 # ------------------------------------------------------------------ data
-@st.cache_data
-def load_all():
-    d = {
-        "geo": an.read_geojson(),
-        "meta": an.read_meta(),
-    }
-    for key, f in {
-        "ind": "indicators.csv", "local": "local_clusters.csv", "glob": "global_moran.csv",
-        "sens": "weights_sensitivity.csv", "persist": "cluster_persistence.csv",
-        "stab": "stability_county.csv", "moe_glob": "moe_global_moran.csv",
-        "moe_sum": "acs_moe_summary.csv", "agree": "perm_vs_analytic_agreement.csv",
-        "mcomp": "model_comparison.csv", "mdiag": "model_diagnostics.csv",
-        "mcoef": "model_coefficients.csv", "mres": "model_ols_residuals.csv",
-        "nb": "neighbors.csv",
-    }.items():
-        d[key] = an.read_csv(f)
-    # Build a dict of available residuals: {model_label: DataFrame}
-    _resid_files = {
-        "OLS":       "model_ols_residuals.csv",
-        "SAR lag":   "model_sar_lag_residuals.csv",
-        "SEM error": "model_sem_error_residuals.csv",
-        "SDM":       "model_sdm_residuals.csv",
-    }
-    d["resid_map"] = {"OLS": d["mres"]}  # OLS always present
-    for label, fname in _resid_files.items():
-        if label == "OLS":
-            continue
-        p = an.DATA_DIR / fname
-        if p.exists():
-            try:
-                d["resid_map"][label] = an.read_csv(fname)
-            except Exception:
-                pass
-    # Analytical layers: prefer R pipeline CSVs when present (fast, high-perm);
-    # fall back to Python computation from core CSVs automatically.
-    def _load_or_compute(filename: str, compute):
-        try:
-            p = an.DATA_DIR / filename
-            return an.read_csv(filename) if p.exists() else compute()
-        except Exception:
-            return None
+# One folder of result files per state (app/data/<ST>/). `stamp` is the modification time of the
+# state's metadata.json, which the pipeline writes last: a rebuilt state is reloaded automatically.
+# The caches hold a limited number of states and windows, so memory stays bounded on a small
+# host even when every state has been built and visitors browse many of them.
+def _stamp(state: str) -> float:
+    return (an.state_dir(state) / "metadata.json").stat().st_mtime
 
-    d["cv_tiers"] = _load_or_compute(
-        "cv_tiers.csv", lambda: an.compute_cv_tiers(d["ind"]))
-    d["evidence"] = _load_or_compute(
-        "evidence_grades.csv",
-        lambda: an.compute_evidence_grades(d["cv_tiers"], d["local"], d["stab"]))
-    d["corro"] = _load_or_compute(
-        "correlogram.csv", lambda: an.compute_correlogram(d["ind"], d["nb"]))
-    d["bvlisa"] = _load_or_compute(
-        "bivariate_lisa.csv", lambda: an.compute_bivariate_lisa(d["ind"], d["nb"]))
+
+@st.cache_data(show_spinner=False, max_entries=12)
+def load_state(state: str, stamp: float) -> dict:
+    """The tables that do not depend on the ACS window."""
+    folder = an.state_dir(state)
+
+    def optional(name: str):
+        return an.read_csv(name, folder) if (folder / name).is_file() else None
+
+    d = {
+        "meta": an.read_meta(folder),
+        "ind": an.read_csv("indicators.csv", folder),
+        "local": optional("local_clusters.csv"),
+        "stab": optional("stability_county.csv"),
+        "evidence": optional("evidence_grades.csv"),
+        "bv": optional("bivariate_lisa.csv"),
+        "bv_pairs": optional("bivariate_pairs.csv"),
+    }
+    # States with very few counties are exported with values only (no neighbour-based statistics).
+    d["full"] = d["local"] is not None and d["meta"].get("analysis", "full") != "values_only"
+    # Evidence grades: use the pipeline's table when it is there, otherwise derive it here.
+    if d["full"] and d["evidence"] is None and d["stab"] is not None:
+        cv = optional("cv_tiers.csv")
+        if cv is None:
+            cv = an.compute_cv_tiers(d["ind"])
+        d["evidence"] = an.compute_evidence_grades(cv, d["local"], d["stab"])
     return d
 
 
-D = load_all()
-META = D["meta"]
-ind_df = pd.DataFrame(META["indicators"])
-LABEL = dict(zip(ind_df["name"], ind_df["label"]))
-IS_RATE = dict(zip(ind_df["name"], ind_df["is_rate"]))
-WINDOWS = [int(y) for y in META["acs_windows"]]
-LATEST = max(WINDOWS)
-P = META["parameters"]
+# Map frame. Every map figure is MAP_HEIGHT px tall, with MAP_FOOT px below the map kept for the
+# legend or colour bar; the opening view (centre and zoom) is fitted to the map area that is left.
+MAP_HEIGHT, MAP_FOOT = 440, 58
+
+
+@st.cache_data(show_spinner=False, max_entries=24)
+def load_window(state: str, year: int, stamp: float) -> dict:
+    """County boundaries, map view and neighbour list for one ACS window.
+
+    Nearly every state uses the same boundaries for all windows; the few whose counties changed
+    (Connecticut, Alaska, Virginia, South Dakota) have a separate file for the affected window.
+    """
+    folder = an.state_dir(state)
+    meta = an.read_meta(folder)
+    geo = an.read_geojson(folder, year, meta)
+    centre, zoom = an.map_view(geo, height_px=MAP_HEIGHT - MAP_FOOT)
+    try:
+        nb = an.read_neighbors(folder, year, meta)
+    except FileNotFoundError:
+        nb = None
+    files = (meta.get("boundaries") or {}).get("files") or {}
+    return {
+        "geo": geo, "centre": centre, "zoom": zoom, "nb": nb,
+        "names": {f["properties"]["GEOID"]: f["properties"]["NAME"] for f in geo["features"]},
+        "own_boundaries": isinstance(files, dict) and files.get(str(year), "counties.geojson") != "counties.geojson",
+    }
+
+
+@st.cache_data(show_spinner=False, max_entries=64)
+def bivariate_on_the_fly(state: str, year: int, x_var: str, y_var: str, stamp: float) -> pd.DataFrame:
+    """Bivariate LISA for one pair, for states whose build has no pipeline table for it."""
+    ind_y = load_state(state, stamp)["ind"]
+    ind_y = ind_y[ind_y["year"] == year].set_index("GEOID")
+    return an.bivariate_lisa_pair(ind_y[x_var], ind_y[y_var], load_window(state, year, stamp)["nb"])
 
 
 def window(y: int) -> str:
-    return f"{an.WINDOW_LABELS.get(y, str(y))} (ACS {y})"
+    return f"{an.window_label(y)} (ACS {y})"
+
+
+STATES = an.available_states()
+if not STATES:
+    st.error("No state has been built yet. From the repository root, run "
+             "`Rscript pipeline/run_all.R NC` (any two-letter state abbreviation) to create app/data/NC/.")
+    st.stop()
 
 
 # ------------------------------------------------- refresh data (local only)
@@ -221,56 +237,112 @@ def _find_rscript() -> str | None:
     return candidates[-1] if candidates else None
 
 
-_view_opts = (["Evidence grade"] if D["evidence"] is not None else []) + \
-    ["Values", "Clusters (FDR-adjusted)", "Clusters (unadjusted)"]
-
-
-# ------------------------------------------------------------- tabs
-st.markdown(
-    """
-    <div class="fa-hero">
-      <h1>Where do North Carolina counties cluster?</h1>
-      <p>Spatial autocorrelation of county socioeconomic indicators, with multiple-testing correction.</p>
-      <div class="fa-hero-rule"></div>
-    </div>
-    """,
-    unsafe_allow_html=True,
-)
+# ------------------------------------------------------------- page
+# The title names the selected state, so it is filled in once the state control below has been read.
+hero = st.container()
 (tab_map,) = st.tabs(["Map explorer"])
 
-local = D["local"]
-stab_all = D["stab"]
-rob_all = an.robust_clusters(stab_all)
-stab = stab_all[stab_all["year"] == LATEST]   # headline numbers use the latest window
-rob = rob_all[rob_all["year"] == LATEST]
+# A state built from inside the app (see "Refresh Census data") is shown as soon as it is ready.
+if "pending_state" in st.session_state:
+    st.session_state["state"] = st.session_state.pop("pending_state")
+if st.session_state.get("state") not in STATES:
+    st.session_state["state"] = "NC" if "NC" in STATES else STATES[0]
 
 # ------------------------------------------------------------ map explorer
 with tab_map:
     st.markdown('<div class="fa-controls-kicker">Map controls</div>', unsafe_allow_html=True)
-    c1, c2, c3 = st.columns([2, 2, 3])
+    c0, c1, c2, c3 = st.columns([1.5, 2.2, 2, 3])
+    with c0:
+        state = st.selectbox("State", STATES, format_func=an.STATE_NAMES.get, key="state")
+    stamp = _stamp(state)
+    D = load_state(state, stamp)
+    META = D["meta"]
+    P = META["parameters"]
+    state_name = an.STATE_NAMES[state]
+    unit = an.county_term(state)
+    ind_df = pd.DataFrame(META["indicators"])
+    LABEL = dict(zip(ind_df["name"], ind_df["label"]))
+    IS_RATE = dict(zip(ind_df["name"], ind_df["is_rate"]))
+    WINDOWS = [int(y) for y in META["acs_windows"]]
+
     with c1:
         indicator = st.selectbox("Indicator", list(LABEL), format_func=LABEL.get)
     with c2:
         year = st.radio("ACS window", WINDOWS, index=len(WINDOWS) - 1, format_func=window, horizontal=True)
-    with c3:
-        view = st.radio(
-            "Map shows", _view_opts, horizontal=True,
-            help=(
-                "**Evidence grade** — one trust label per county, combining FDR significance, "
-                "agreement between the permutation and analytic tests, and resampling stability "
-                "(*Robust* down to *Unreliable estimate*).\n\n"
-                "**Values** — the raw indicator value itself, shaded continuously. No cluster "
-                "testing involved.\n\n"
-                "**Clusters (FDR-adjusted)** — hotspot/coldspot/outlier labels after correcting "
-                "for testing all 100 counties at once. The recommended cluster view.\n\n"
-                "**Clusters (unadjusted)** — the same cluster test at a flat 5% cutoff, with no "
-                "correction — includes false alarms that FDR adjustment would remove."
-            ),
+    W = load_window(state, year, stamp)
+    n_counties = len(W["names"])
+
+    if D["full"]:
+        view_opts = (["Evidence grade"] if D["evidence"] is not None else []) + \
+            ["Values", "Clusters (FDR-adjusted)", "Clusters (unadjusted)"]
+        view_help = (
+            "**Evidence grade** \u2014 one trust label per county, combining FDR significance, "
+            "agreement between the permutation and analytic tests, and resampling stability "
+            "(*Robust* down to *Unreliable estimate*).\n\n"
+            "**Values** \u2014 the raw indicator value itself, shaded continuously. No cluster "
+            "testing involved.\n\n"
+            "**Clusters (FDR-adjusted)** \u2014 hotspot/coldspot/outlier labels after correcting "
+            f"for testing all {n_counties} {unit} at once. The recommended cluster view.\n\n"
+            "**Clusters (unadjusted)** \u2014 the same cluster test at a flat 5% cutoff, with no "
+            "correction \u2014 includes false alarms that FDR adjustment would remove."
         )
-    st.caption(
-        f"Built {META['built_at']}. {P['n_permutations']:,} permutations, seed {P['seed']}. "
-        "Data: U.S. Census Bureau, American Community Survey."
+    else:
+        view_opts = ["Values"]
+        view_help = "**Values** \u2014 the raw indicator value itself, shaded continuously."
+    with c3:
+        view = st.radio("Map shows", view_opts, horizontal=True, help=view_help)
+
+    # A state with too few counties for cluster tests gets a title that does not promise any.
+    if D["full"]:
+        hero_title = f"Where do {state_name} {unit} cluster?"
+        hero_sub = "Spatial autocorrelation of county socioeconomic indicators, with multiple-testing correction."
+    else:
+        hero_title = f"{state_name}: county indicators"
+        hero_sub = "County socioeconomic indicators from the American Community Survey, with margins of error."
+    hero.markdown(
+        f"""
+        <div class="fa-hero">
+          <h1>{hero_title}</h1>
+          <p>{hero_sub}</p>
+          <div class="fa-hero-rule"></div>
+        </div>
+        """,
+        unsafe_allow_html=True,
     )
+
+    if D["full"]:
+        st.caption(
+            f"Built {META['built_at']}. {P['n_permutations']:,} permutations, seed {P['seed']}. "
+            "Data: U.S. Census Bureau, American Community Survey."
+        )
+    else:
+        st.caption(f"Built {META['built_at']}. Data: U.S. Census Bureau, American Community Survey.")
+
+    # Things worth knowing about this particular state or window; most states show none of them.
+    if not D["full"]:
+        st.info(
+            f"{state_name} has {n_counties} {unit if n_counties != 1 else an.county_term(state, plural=False)}"
+            f" \u2014 too few for neighbour-based statistics (at least {P.get('min_counties_spatial', 10)} are needed),"
+            " so the map shows the values only."
+        )
+    notes = []
+    if D["full"] and n_counties < 30:
+        notes.append(
+            f"{state_name} has only {n_counties} {unit}, so the cluster tests have little statistical power "
+            f"here: few or none can stay significant after FDR correction."
+        )
+    islands = [r for r in (META.get("island_links") or []) if int(r.get("year", year)) == year]
+    if islands:
+        links = "; ".join(f"{r['NAME']} \u2192 {r['linked_to_NAME']}" for r in islands)
+        notes.append(f"Islands with no land neighbour are linked to the nearest county for the neighbour statistics: {links}.")
+    if W["own_boundaries"]:
+        notes.append(f"The {an.window_label(year)} estimates are mapped on the county boundaries of that period, "
+                     "which differ from the current ones.")
+    if META.get("quick_build"):
+        notes.append("Preview build: computed with fewer permutations and draws than the full analysis.")
+    if notes:
+        st.caption(" ".join(notes))
+
     # The pipeline runner (and the Census API key field it needs) only ever renders
     # when an R installation is actually found on this machine -- i.e. the author's
     # own computer. A Streamlit Community Cloud deployment has no R runtime, so
@@ -278,13 +350,22 @@ with tab_map:
     # instead: no button, no API key field, nothing to run.
     _auto_rscript = _find_rscript()
     if _auto_rscript:
-        with st.expander("Refresh Census data (author only — runs locally)"):
+        with st.expander("Refresh Census data (author only \u2014 runs locally)"):
             st.caption(
-                "Re-pulls every ACS variable from the Census API and rebuilds all files in "
-                "app/data/. This only works because R is installed on this machine; it never "
+                "Re-pulls every ACS variable for one state from the Census API and rebuilds its files in "
+                "app/data/<ST>/. This only works because R is installed on this machine; it never "
                 "appears for visitors to the deployed site."
             )
-            _repo_root = an.DATA_DIR.parent.parent  # app/data -> app -> repo root
+            _repo_root = an.DATA_ROOT.parent.parent  # app/data -> app -> repo root
+            _all_states = list(an.STATE_NAMES)
+            build_state = st.selectbox(
+                "State to build", _all_states, index=_all_states.index(state),
+                format_func=lambda a: an.STATE_NAMES[a] + ("" if a in STATES else " (not built yet)"),
+            )
+            quick = st.checkbox(
+                "Quick preview build (far fewer permutations and draws; minutes instead of half an hour, "
+                "and labelled as a preview in the app)"
+            )
             api_key = st.text_input(
                 "Census API key", type="password",
                 value=os.environ.get("CENSUS_API_KEY", ""),
@@ -293,19 +374,19 @@ with tab_map:
                 key="census_api_key_input",
             )
             confirm = st.checkbox(
-                "I understand this calls the Census API and can take 10–30 minutes "
-                "(153 indicator pairs × 3 ACS windows for bivariate LISA alone)"
+                "I understand this calls the Census API and, at the full settings, takes roughly half an "
+                "hour per 100 counties on one core (less with several)"
             )
             if st.button("Run pipeline now", disabled=not (api_key and confirm)):
                 env = os.environ.copy()
                 env["CENSUS_API_KEY"] = api_key
+                cmd = [_auto_rscript, "pipeline/run_all.R", build_state] + (["--quick"] if quick else [])
                 log_lines: list[str] = []
                 log_box = st.empty()
-                log_box.code("Starting pipeline/run_all.R ...")
+                log_box.code(f"Starting pipeline/run_all.R {build_state} ...")
                 try:
                     proc = subprocess.Popen(
-                        [_auto_rscript, "pipeline/run_all.R"],
-                        cwd=str(_repo_root), env=env,
+                        cmd, cwd=str(_repo_root), env=env,
                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                         text=True, bufsize=1,
                     )
@@ -317,8 +398,9 @@ with tab_map:
                     st.error(f"Couldn't run '{_auto_rscript}'.")
                 else:
                     if proc.returncode == 0:
-                        st.success("Pipeline finished. Reloading data…")
-                        load_all.clear()
+                        st.success(f"Pipeline finished for {an.STATE_NAMES[build_state]}. Reloading data\u2026")
+                        st.cache_data.clear()
+                        st.session_state["pending_state"] = build_state
                         st.rerun()
                     else:
                         st.error(f"Pipeline exited with code {proc.returncode}. See the log above.")
@@ -326,15 +408,30 @@ with tab_map:
         st.caption(f"Data last refreshed {META['built_at']}.")
     st.divider()
 
-    sub = local[(local["indicator"] == indicator) & (local["year"] == year)].copy()
+    # One row per county of this window's boundaries: value, margin of error and, where the state
+    # has them, the cluster results.
     ind_y = D["ind"][D["ind"]["year"] == year].set_index("GEOID")
+    sub = pd.DataFrame({"GEOID": list(W["names"]), "NAME": list(W["names"].values())})
+    if "NAME" in ind_y.columns:
+        # Label counties with their ACS name ("Fairfax city", "Fairfax County"): the bare name on
+        # the boundary file is not unique in every state.
+        sub["NAME"] = sub["GEOID"].map(ind_y["NAME"].map(an.county_label)).fillna(sub["NAME"])
+    sub["value"] = sub["GEOID"].map(ind_y[indicator])
     sub["moe"] = sub["GEOID"].map(ind_y[f"{indicator}_moe"])
     sub["Estimate"] = [an.fmt_value(v, IS_RATE[indicator], indicator) for v in sub["value"]]
     sub["Margin of error (90%)"] = [an.fmt_value(v, IS_RATE[indicator], indicator) for v in sub["moe"]]
-    sub["FDR p"] = sub["p_fdr"].round(3)
+    hover = {"GEOID": False, "Estimate": True, "Margin of error (90%)": True}
+    if D["full"]:
+        loc = D["local"]
+        loc = loc[(loc["indicator"] == indicator) & (loc["year"] == year)][["GEOID", "p_fdr", "cluster_raw", "cluster_fdr"]]
+        sub = sub.merge(loc, on="GEOID", how="left")
+        for col in ("cluster_raw", "cluster_fdr"):
+            sub[col] = sub[col].fillna("Not significant")
+        sub["FDR p"] = sub["p_fdr"].round(3)
+        hover["FDR p"] = True
     cl_col = "cluster_fdr" if view == "Clusters (FDR-adjusted)" else "cluster_raw"
-    center = {"lat": 35.2, "lon": -79.6}
-    hover = {"GEOID": False, "Estimate": True, "Margin of error (90%)": True, "FDR p": True}
+    map_kwargs = dict(geojson=W["geo"], locations="GEOID", featureidkey="properties.GEOID",
+                      hover_name="NAME", map_style="white-bg", center=W["centre"], zoom=W["zoom"])
 
     if view == "Evidence grade" and D["evidence"] is not None:
         ev = D["evidence"][(D["evidence"]["indicator"] == indicator) & (D["evidence"]["year"] == year)][
@@ -343,48 +440,60 @@ with tab_map:
         sub["Grade"] = pd.Categorical(sub["grade"], categories=an.GRADE_ORDER, ordered=True)
         hover_eg = {**hover, "Grade": True}
         fig = px.choropleth_map(
-            sub, geojson=D["geo"], locations="GEOID", featureidkey="properties.GEOID", color="Grade",
-            color_discrete_map=an.GRADE_COLORS, category_orders={"Grade": an.GRADE_ORDER},
-            hover_name="NAME", hover_data=hover_eg, map_style="white-bg", center=center, zoom=5.15, opacity=0.85)
+            sub, color="Grade", color_discrete_map=an.GRADE_COLORS, category_orders={"Grade": an.GRADE_ORDER},
+            hover_data=hover_eg, opacity=0.85, **map_kwargs)
     elif view == "Values":
         fig = px.choropleth_map(
-            sub, geojson=D["geo"], locations="GEOID", featureidkey="properties.GEOID", color="value",
-            color_continuous_scale="Viridis", hover_name="NAME", hover_data=hover, map_style="white-bg",
-            center=center, zoom=5.15, opacity=0.8, labels={"value": LABEL[indicator]})
-        fig.update_coloraxes(colorbar=dict(orientation="h", y=-0.02, thickness=12, len=0.6,
+            sub, color="value", color_continuous_scale="Viridis", hover_data=hover,
+            opacity=0.8, labels={"value": LABEL[indicator]}, **map_kwargs)
+        fig.update_coloraxes(colorbar=dict(orientation="h", yanchor="top", y=-0.02, ypad=6, thickness=12, len=0.6,
                                            title=dict(text=""), **({"tickformat": ".0%"} if IS_RATE[indicator] else {})))
+        if sub["value"].nunique() < 2:          # a single county (District of Columbia): no scale to show
+            fig.update_coloraxes(showscale=False)
     else:
         sub["Cluster"] = sub[cl_col]
         hover["Cluster"] = True
         fig = px.choropleth_map(
-            sub, geojson=D["geo"], locations="GEOID", featureidkey="properties.GEOID", color="Cluster",
-            color_discrete_map=an.CLUSTER_COLORS, category_orders={"Cluster": an.CLUSTER_ORDER},
-            hover_name="NAME", hover_data=hover, map_style="white-bg", center=center, zoom=5.15, opacity=0.85)
-    fig.update_layout(margin=dict(l=0, r=0, t=0, b=0), height=440, legend=dict(orientation="h", y=-0.02))
+            sub, color="Cluster", color_discrete_map=an.CLUSTER_COLORS, category_orders={"Cluster": an.CLUSTER_ORDER},
+            hover_data=hover, opacity=0.85, **map_kwargs)
+    map_layout = dict(margin=dict(l=0, r=0, t=0, b=MAP_FOOT), height=MAP_HEIGHT,
+                      legend=dict(orientation="h", yanchor="top", y=-0.02, x=0))
+    fig.update_layout(**map_layout)
     st.markdown(f'<div class="fa-map-title">{LABEL[indicator]}, {window(year)}</div>', unsafe_allow_html=True)
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, width="stretch")
 
-    if D["bvlisa"] is not None:
-        with st.expander("Bivariate LISA — spatial co-clustering of indicator pairs"):
-            bv = D["bvlisa"][D["bvlisa"]["year"] == year]
-            bv_pairs = sorted(bv["pair_label"].unique().tolist())
+    if D["full"] and W["nb"] is not None:
+        with st.expander("Bivariate LISA \u2014 spatial co-clustering of indicator pairs"):
+            # Pairs tested by the pipeline when this state's build includes them; otherwise every
+            # pair of indicators, computed here on demand.
+            from_pipeline = D["bv"] is not None and D["bv_pairs"] is not None
+            if from_pipeline:
+                bv_pairs = list(zip(D["bv_pairs"]["x_var"], D["bv_pairs"]["y_var"]))
+            else:
+                bv_pairs = an.bivariate_pairs(list(LABEL))
             if len(bv_pairs):
-                sel_pair = st.selectbox("Indicator pair", bv_pairs, key="bv_pair")
-                bv_sub = bv[bv["pair_label"] == sel_pair].copy()
+                x_var, y_var = st.selectbox(
+                    "Indicator pair", bv_pairs, key=f"bv_pair_{state}",
+                    format_func=lambda pr: f"{LABEL[pr[0]]} (focal) ~ {LABEL[pr[1]]} (lag)")
+                if from_pipeline:
+                    # The pipeline table lists only the counties significant before FDR correction.
+                    bv = D["bv"]
+                    bv = bv[(bv["year"] == year) & (bv["x_var"] == x_var) & (bv["y_var"] == y_var)][["GEOID", "cluster_fdr"]]
+                else:
+                    bv = bivariate_on_the_fly(state, year, x_var, y_var, stamp)[["GEOID", "cluster_fdr"]]
+                bv_sub = sub[["GEOID", "NAME"]].merge(bv, on="GEOID", how="left")
+                bv_sub["cluster_fdr"] = bv_sub["cluster_fdr"].fillna("Not significant")
                 bv_sub["Cluster"] = bv_sub["cluster_fdr"]
                 bvfig = px.choropleth_map(
-                    bv_sub, geojson=D["geo"], locations="GEOID", featureidkey="properties.GEOID", color="Cluster",
-                    color_discrete_map=an.CLUSTER_COLORS, category_orders={"Cluster": an.CLUSTER_ORDER},
-                    hover_name="NAME", hover_data={"GEOID": False, "cluster_fdr": True},
-                    map_style="white-bg", center=center, zoom=5.15, opacity=0.85)
-                bvfig.update_layout(margin=dict(l=0, r=0, t=0, b=0), height=370,
-                                    legend=dict(orientation="h", y=-0.02))
-                st.plotly_chart(bvfig, use_container_width=True)
+                    bv_sub, color="Cluster", color_discrete_map=an.CLUSTER_COLORS,
+                    category_orders={"Cluster": an.CLUSTER_ORDER},
+                    hover_data={"GEOID": False, "cluster_fdr": True}, opacity=0.85, **map_kwargs)
+                bvfig.update_layout(**map_layout)      # same frame as the main map, so the same view fits
+                st.plotly_chart(bvfig, width="stretch")
                 st.caption(
                     "Each county's *focal* indicator value is compared against its neighbours' *lagged* indicator value. "
                     "High-High means the focal county has a high focal value and its neighbours have high lagged values. "
-                    "p-values are FDR-adjusted (BH) across 100 counties."
+                    f"p-values are FDR-adjusted (BH) across {n_counties} {unit}."
                 )
             else:
                 st.info("Bivariate LISA results not available for the selected window.")
-

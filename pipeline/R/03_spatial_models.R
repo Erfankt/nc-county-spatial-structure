@@ -5,25 +5,49 @@
 # Outcome: poverty rate (latest ACS window). Predictors are standardised (z-scores), so
 # coefficients are the change in poverty rate per 1 SD of the predictor.
 # Income is deliberately excluded from the predictors (it is nearly a mechanical function of poverty).
+#
+# The state comes from the STATE environment variable (see 00_config.R). States with fewer than
+# MIN_COUNTIES_MODELS counties are skipped: the Durbin model alone estimates twelve coefficients.
 
 source("pipeline/R/00_config.R")
 source("pipeline/R/helpers.R")
+ensure_dirs()
 
-ind  <- readRDS("data/derived/nc_county_indicators.rds")
-geom <- readRDS("data/derived/nc_county_geometry.rds") %>% arrange(GEOID)
+ind   <- load_indicators()
+geoms <- load_geoms()
+scope <- analysis_scope(geoms)
+if (!scope$models) {
+  stop(STATE$name, " has ", count_label(scope$n_latest), ", fewer than the ", MIN_COUNTIES_MODELS,
+       " needed for the regression models.", call. = FALSE)
+}
+message("=== ", STATE$name, " (", STATE$abbr, "): spatial regression models ===")
 
-yr <- max(YEARS)
-d  <- ind[ind$year == yr, ]
-d  <- d[match(geom$GEOID, d$GEOID), ] %>%
-  mutate(log_pop = log(pop), log_home_value = log(med_home_value)) %>%
+yr   <- max(YEARS)
+geom <- geom_of(geoms, yr)
+d    <- ind[ind$year == yr, ]
+d    <- d[match(geom$GEOID, d$GEOID), ] %>%
+  mutate(log_pop = log(pop), log_home_value = log(med_home_value))
+
+# Counties with an unpublished outcome or predictor are left out of the models (none in most states).
+model_vars <- c("poverty_rate", "ba_plus_rate", "unemp_rate", "med_age", "log_pop", "log_home_value")
+in_model   <- complete.cases(d[, model_vars]) & is.finite(d$log_pop) & is.finite(d$log_home_value)
+if (sum(in_model) < MIN_COUNTIES_MODELS) {
+  stop(STATE$name, ": only ", sum(in_model), " counties have every model variable; models skipped.", call. = FALSE)
+}
+if (!all(in_model)) {
+  message(sum(!in_model), " counties without a complete set of model variables are left out: ",
+          paste(geom$NAME[!in_model], collapse = ", "))
+}
+geom_m <- geom[in_model, ]
+d <- d[in_model, ] %>%
   mutate(across(c(ba_plus_rate, unemp_rate, med_age, log_pop, log_home_value),
                 ~ as.numeric(scale(.x)), .names = "{.col}_z"))
 
 f <- poverty_rate ~ ba_plus_rate_z + unemp_rate_z + med_age_z + log_pop_z + log_home_value_z
 
 weights_list <- list(
-  queen = build_queen_lw(geom),
-  knn5  = build_knn_lw(geom, 5)
+  queen = build_queen_lw(geom_m),
+  knn5  = build_knn_lw(geom_m, 5)
 )
 
 lm_tests <- if (exists("lm.RStests", envir = asNamespace("spdep"))) spdep::lm.RStests else spdep::lm.LMtests
@@ -32,9 +56,9 @@ set.seed(SEED)
 ols <- lm(f, data = d)
 write_csv(
   as_tibble(summary(ols)$coefficients, rownames = "term") %>% mutate(model = "OLS"),
-  "outputs/tables/model_coefficients_ols.csv"
+  tab_path("model_coefficients_ols.csv")
 )
-writeLines(capture.output(summary(ols)), "outputs/tables/model_ols_summary.txt")
+writeLines(capture.output(summary(ols)), tab_path("model_ols_summary.txt"))
 
 fit_one <- function(wname, lw) {
   message("Fitting models with ", wname, " weights ...")
@@ -78,33 +102,35 @@ fit_one <- function(wname, lw) {
   writeLines(
     c(capture.output(summary(sar)), "", "---- Impacts (SAR lag model) ----",
       capture.output(summary(imp, zstats = TRUE, short = TRUE))),
-    sprintf("outputs/tables/model_sar_summary_%s.txt", wname)
+    tab_path(sprintf("model_sar_summary_%s.txt", wname))
   )
 
   list(diag = diag, comp = comp, coefs = coefs)
 }
 
 fits <- imap(weights_list, ~ fit_one(.y, .x))
-write_csv(map_dfr(fits, "diag"),  "outputs/tables/model_residual_diagnostics.csv")
-write_csv(map_dfr(fits, "comp"),  "outputs/tables/model_comparison.csv")
-write_csv(map_dfr(fits, "coefs"), "outputs/tables/model_coefficients_spatial.csv")
+write_csv(map_dfr(fits, "diag"),  tab_path("model_residual_diagnostics.csv"))
+write_csv(map_dfr(fits, "comp"),  tab_path("model_comparison.csv"))
+write_csv(map_dfr(fits, "coefs"), tab_path("model_coefficients_spatial.csv"))
 
 print(map_dfr(fits, "diag"))
 print(map_dfr(fits, "comp"))
 
-# Export OLS residuals (used by the web app's residual map)
-write_csv(tibble(GEOID = geom$GEOID, NAME = geom$NAME, ols_resid = as.numeric(residuals(ols))),
-          "outputs/tables/model_ols_residuals.csv")
+# Export OLS residuals (one row per county; NA for a county left out of the models)
+ols_resid <- rep(NA_real_, nrow(geom))
+ols_resid[in_model] <- as.numeric(residuals(ols))
+write_csv(tibble(GEOID = geom$GEOID, NAME = geom$NAME, ols_resid = ols_resid),
+          tab_path("model_ols_residuals.csv"))
 
 # Residual map from OLS: where does the non-spatial model miss?
-d_res <- geom %>% mutate(ols_resid = residuals(ols))
+d_res <- geom %>% mutate(ols_resid = ols_resid)
 p_res <- ggplot(d_res) +
   geom_sf(aes(fill = ols_resid), colour = "white", linewidth = 0.15) +
   scale_fill_gradient2(low = "#2166ac", mid = "white", high = "#b2182b", midpoint = 0,
                        name = "OLS residual") +
-  labs(title = paste0("OLS residuals: poverty rate, ", yr),
+  labs(title = paste0(STATE$name, " -- OLS residuals: poverty rate, ", yr),
        subtitle = "Clustering of residuals indicates unmodelled spatial dependence") +
   theme_map()
-ggsave("outputs/figures/ols_residuals_map.png", p_res, width = 8, height = 4.5, dpi = 200)
+ggsave(fig_path("ols_residuals_map.png"), p_res, width = 8, height = 4.5, dpi = 200)
 
-message("03_spatial_models.R complete.")
+message("03_spatial_models.R complete (", STATE$abbr, ").")

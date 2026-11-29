@@ -1,6 +1,8 @@
-"""Pure-pandas helpers for the NC County Spatial Structure app (no Streamlit imports).
+"""Pure-pandas helpers for the County Spatial Structure app (no Streamlit imports).
 
 Kept separate from the UI so the logic can be unit-tested and cross-checked against the R pipeline.
+
+Result files live in one folder per state, ``app/data/<ST>/``, written by ``pipeline/R/04_export.R``.
 """
 from __future__ import annotations
 
@@ -11,7 +13,23 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-DATA_DIR = Path(__file__).parent / "data"
+DATA_ROOT = Path(__file__).parent / "data"
+
+# The 50 states and the District of Columbia. Kept in sync with STATE_TABLE in
+# pipeline/R/00_config.R (tests/test_analysis.py checks that the two lists agree).
+STATE_NAMES = {
+    "AL": "Alabama", "AK": "Alaska", "AZ": "Arizona", "AR": "Arkansas", "CA": "California",
+    "CO": "Colorado", "CT": "Connecticut", "DE": "Delaware", "DC": "District of Columbia",
+    "FL": "Florida", "GA": "Georgia", "HI": "Hawaii", "ID": "Idaho", "IL": "Illinois",
+    "IN": "Indiana", "IA": "Iowa", "KS": "Kansas", "KY": "Kentucky", "LA": "Louisiana",
+    "ME": "Maine", "MD": "Maryland", "MA": "Massachusetts", "MI": "Michigan", "MN": "Minnesota",
+    "MS": "Mississippi", "MO": "Missouri", "MT": "Montana", "NE": "Nebraska", "NV": "Nevada",
+    "NH": "New Hampshire", "NJ": "New Jersey", "NM": "New Mexico", "NY": "New York",
+    "NC": "North Carolina", "ND": "North Dakota", "OH": "Ohio", "OK": "Oklahoma", "OR": "Oregon",
+    "PA": "Pennsylvania", "RI": "Rhode Island", "SC": "South Carolina", "SD": "South Dakota",
+    "TN": "Tennessee", "TX": "Texas", "UT": "Utah", "VT": "Vermont", "VA": "Virginia",
+    "WA": "Washington", "WV": "West Virginia", "WI": "Wisconsin", "WY": "Wyoming",
+}
 
 CLUSTER_ORDER = ["High-High", "Low-Low", "High-Low", "Low-High", "Not significant"]
 CLUSTER_COLORS = {
@@ -46,7 +64,37 @@ CV_TIER_COLORS = {
     "Undetermined":     "#aaaaaa",
 }
 
-WINDOW_LABELS = {2012: "2008-2012", 2017: "2013-2017", 2022: "2018-2022"}
+STATE_FIPS = {
+    "AL": "01", "AK": "02", "AZ": "04", "AR": "05", "CA": "06", "CO": "08", "CT": "09", "DE": "10",
+    "DC": "11", "FL": "12", "GA": "13", "HI": "15", "ID": "16", "IL": "17", "IN": "18", "IA": "19",
+    "KS": "20", "KY": "21", "LA": "22", "ME": "23", "MD": "24", "MA": "25", "MI": "26", "MN": "27",
+    "MS": "28", "MO": "29", "MT": "30", "NE": "31", "NV": "32", "NH": "33", "NJ": "34", "NM": "35",
+    "NY": "36", "NC": "37", "ND": "38", "OH": "39", "OK": "40", "OR": "41", "PA": "42", "RI": "44",
+    "SC": "45", "SD": "46", "TN": "47", "TX": "48", "UT": "49", "VT": "50", "VA": "51", "WA": "53",
+    "WV": "54", "WI": "55", "WY": "56",
+}
+
+
+def county_term(abbr: str, plural: bool = True) -> str:
+    """What a state calls its county-equivalents: parishes in Louisiana, boroughs in Alaska."""
+    one, many = {"LA": ("parish", "parishes"), "AK": ("borough", "boroughs")}.get(abbr, ("county", "counties"))
+    return many if plural else one
+
+
+def county_label(acs_name: str) -> str:
+    """The ACS name of a county without its state: 'Fairfax city, Virginia' -> 'Fairfax city'.
+
+    Used to label counties on the maps, because the bare name is not unique in every state:
+    Virginia has a Fairfax County and a Fairfax city, Maryland a Baltimore County and a Baltimore city.
+    """
+    return str(acs_name).rsplit(",", 1)[0].strip()
+
+
+def window_label(year: int) -> str:
+    """The five-year span of an ACS 5-year window given its end year: 2022 -> '2018-2022'."""
+    return f"{int(year) - 4}-{int(year)}"
+
+
 TERM_LABELS = {
     "(Intercept)": "Intercept",
     "ba_plus_rate_z": "Bachelor's degree or higher",
@@ -58,18 +106,152 @@ TERM_LABELS = {
 
 
 # ---------------------------------------------------------------- loading
-def read_csv(name: str, data_dir: Path = DATA_DIR) -> pd.DataFrame:
-    return pd.read_csv(data_dir / name, dtype={"GEOID": str, "neighbor": str})
+def state_dir(abbr: str, root: Path = DATA_ROOT) -> Path:
+    """Folder holding one state's result files."""
+    return Path(root) / abbr
 
 
-def read_geojson(data_dir: Path = DATA_DIR) -> dict:
-    with open(data_dir / "counties.geojson", encoding="utf-8") as f:
+def available_states(root: Path = DATA_ROOT) -> list[str]:
+    """Abbreviations of the states whose results have been built, ordered by state name.
+
+    A state counts as built once its folder contains metadata.json, which the pipeline writes last.
+    """
+    root = Path(root)
+    if not root.is_dir():
+        return []
+    found = [d.name for d in root.iterdir()
+             if d.is_dir() and d.name in STATE_NAMES and (d / "metadata.json").is_file()]
+    return sorted(found, key=STATE_NAMES.get)
+
+
+_ID_COLUMNS = {"GEOID": str, "neighbor": str, "linked_to": str}
+
+
+def read_csv(name: str, data_dir: Path) -> pd.DataFrame:
+    """Read one result table. Identifier columns stay text so that leading zeros survive
+    (county GEOIDs start with the state FIPS code: 01 for Alabama, 06 for California)."""
+    return pd.read_csv(Path(data_dir) / name, dtype=_ID_COLUMNS)
+
+
+def read_meta(data_dir: Path) -> dict:
+    with open(Path(data_dir) / "metadata.json", encoding="utf-8") as f:
         return json.load(f)
 
 
-def read_meta(data_dir: Path = DATA_DIR) -> dict:
-    with open(data_dir / "metadata.json", encoding="utf-8") as f:
+def _window_file(meta: dict | None, kind: str, year: int | None, default: str) -> str:
+    """File holding the boundaries ('files') or neighbour list ('neighbors') of an ACS window.
+
+    Nearly every state has one file for all windows. A state whose counties changed between
+    windows (Connecticut, Alaska, Virginia, South Dakota) lists a separate file per window in
+    metadata.json; older builds have no such list and always use the default."""
+    table = ((meta or {}).get("boundaries") or {}).get(kind) or {}
+    if year is None or not isinstance(table, dict):
+        return default
+    return table.get(str(int(year)), default)
+
+
+def read_geojson(data_dir: Path, year: int | None = None, meta: dict | None = None) -> dict:
+    """County boundaries (GeoJSON, WGS84) for an ACS window."""
+    with open(Path(data_dir) / _window_file(meta, "files", year, "counties.geojson"), encoding="utf-8") as f:
         return json.load(f)
+
+
+def read_neighbors(data_dir: Path, year: int | None = None, meta: dict | None = None) -> pd.DataFrame:
+    """Queen-contiguity neighbour list (GEOID, neighbor) for an ACS window."""
+    return read_csv(_window_file(meta, "neighbors", year, "neighbors.csv"), data_dir)
+
+
+# ------------------------------------------------------------------ map view
+def _exterior_rings(geojson: dict) -> list[np.ndarray]:
+    """Exterior ring of every polygon in a FeatureCollection, each an (n, 2) array of lon, lat."""
+    rings = []
+    for feat in geojson["features"]:
+        geom = feat.get("geometry") or {}
+        if geom.get("type") == "MultiPolygon":
+            polys = geom["coordinates"]
+        elif geom.get("type") == "Polygon":
+            polys = [geom["coordinates"]]
+        else:                                   # nothing to draw for this feature
+            continue
+        rings.extend(np.asarray(poly[0], dtype=float)[:, :2] for poly in polys if poly and len(poly[0]))
+    if not rings:
+        raise ValueError("the boundary file contains no polygons")
+    return rings
+
+
+def _merc(deg):
+    """Web-Mercator y (in radians) of a latitude in degrees."""
+    return np.log(np.tan(np.pi / 4 + np.radians(np.clip(deg, -85.0, 85.0)) / 2))
+
+
+def _fit(rings: list[np.ndarray], width_px: float, height_px: float, fill: float) -> tuple[dict, float]:
+    """Centre and zoom at which the bounding box of the rings fills `fill` of the frame."""
+    xy = np.vstack(rings)
+    x0, x1 = float(xy[:, 0].min()), float(xy[:, 0].max())
+    y0, y1 = float(_merc(xy[:, 1].min())), float(_merc(xy[:, 1].max()))
+    centre_lat = float(np.degrees(2 * np.arctan(np.exp((y0 + y1) / 2)) - np.pi / 2))
+    centre_lon = ((x0 + x1) / 2 + 180.0) % 360.0 - 180.0
+    zoom_w = np.log2(width_px * fill * 360.0 / (512.0 * max(x1 - x0, 1e-6)))
+    zoom_h = np.log2(height_px * fill * 2 * np.pi / (512.0 * max(y1 - y0, 1e-9)))
+    return {"lat": centre_lat, "lon": centre_lon}, float(min(zoom_w, zoom_h))
+
+
+def _far_from_the_bulk(rings: list[np.ndarray], core_share: float = 0.99, margin: float = 0.15) -> np.ndarray:
+    """Flags the rings lying clear of the bulk of the state: outside the extent of the largest
+    rings that together hold `core_share` of the area, widened by `margin` of it on every side."""
+    far = np.zeros(len(rings), dtype=bool)
+    if len(rings) < 2:
+        return far
+    scale = np.cos(np.radians(np.mean([r[:, 1].mean() for r in rings])))
+
+    def area(r: np.ndarray) -> float:           # shoelace formula, east-west distances shrunk by latitude
+        x, y = r[:, 0] * scale, r[:, 1]
+        return 0.5 * abs(float(np.dot(x[:-1], y[1:]) - np.dot(x[1:], y[:-1])))
+
+    areas = np.array([area(r) for r in rings])
+    total = float(areas.sum())
+    if not total > 0:
+        return far
+    order = np.argsort(-areas)
+    n_core = int(np.searchsorted(np.cumsum(areas[order]), core_share * total)) + 1
+    core = [rings[i] for i in order[:n_core]]
+    x0, x1 = min(r[:, 0].min() for r in core), max(r[:, 0].max() for r in core)
+    y0, y1 = min(r[:, 1].min() for r in core), max(r[:, 1].max() for r in core)
+    mx, my = margin * (x1 - x0), margin * (y1 - y0)
+    return np.array([r[:, 0].max() < x0 - mx or r[:, 0].min() > x1 + mx or
+                     r[:, 1].max() < y0 - my or r[:, 1].min() > y1 + my for r in rings])
+
+
+def map_view(geojson: dict, width_px: float = 820, height_px: float = 440, fill: float = 0.92,
+             min_px: float = 3.0) -> tuple[dict, float]:
+    """Centre and zoom that fit a state's counties into a web-map frame of the given size.
+
+    Returns ({"lat": ..., "lon": ...}, zoom) for a Web-Mercator map whose world is 512 px wide at
+    zoom 0 (MapLibre, which Plotly's map traces use). `fill` leaves a small margin around the state.
+
+    The view is not stretched to reach land that could not be seen in it anyway. Honolulu County
+    includes the Northwestern Hawaiian Islands, islets of a few square kilometres strung out over
+    2,000 km beyond Kauai: a view that reached them would show each as less than a pixel and push
+    the inhabited islands into a corner. So when every piece of land lying clear of the bulk of the
+    state would be under `min_px` pixels across, the view is fitted to the rest (the islets are still
+    drawn). Alaska's western Aleutians are just as far out but many pixels wide, and stay in view.
+    """
+    rings = _exterior_rings(geojson)
+    lon_all = np.concatenate([r[:, 0] for r in rings])
+    if lon_all.max() - lon_all.min() > 180:  # Alaska: the western Aleutians lie across the 180th meridian
+        rings = [np.column_stack([np.where(r[:, 0] > 0, r[:, 0] - 360.0, r[:, 0]), r[:, 1]]) for r in rings]
+    centre, zoom = _fit(rings, width_px, height_px, fill)
+    far = _far_from_the_bulk(rings)
+    if far.any():
+        px_per_deg = 512.0 * 2 ** zoom / 360.0
+
+        def size_px(r: np.ndarray) -> float:
+            height = float(np.degrees(_merc(r[:, 1].max()) - _merc(r[:, 1].min())))
+            return max(float(r[:, 0].max() - r[:, 0].min()), height) * px_per_deg
+
+        if max(size_px(r) for r, f in zip(rings, far) if f) < min_px:
+            centre, zoom = _fit([r for r, f in zip(rings, far) if not f], width_px, height_px, fill)
+    return centre, zoom
 
 
 # ------------------------------------------------------- spatial statistics
@@ -226,15 +408,15 @@ def _bh_fdr(p_vals: np.ndarray) -> np.ndarray:
 
 
 def _bv_quadrant(zx: float, lag_zy: float) -> str:
-    if zx > 0 and lag_zy > 0:
+    """Quadrant of a county's own standardised x and its neighbours' mean standardised y.
+    Zero counts as "high", the convention of pipeline/R/helpers.R."""
+    if zx >= 0 and lag_zy >= 0:
         return "High-High"
     if zx < 0 and lag_zy < 0:
         return "Low-Low"
-    if zx > 0 and lag_zy <= 0:
+    if zx >= 0 and lag_zy < 0:
         return "High-Low"
-    if zx <= 0 and lag_zy > 0:
-        return "Low-High"
-    return "Not significant"
+    return "Low-High"
 
 
 def _morans_i_perm(
@@ -280,8 +462,14 @@ def compute_cv_tiers(ind: pd.DataFrame) -> pd.DataFrame:
     Returns columns: year, indicator, GEOID, NAME, cv_pct, cv_tier.
     """
     long = _ind_long(ind)
-    long["cv_pct"] = (long["moe"].abs() / 1.645 / long["value"].abs() * 100)
-    long["cv_tier"] = long.apply(lambda r: cv_tier(r["value"], r["moe"]), axis=1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        cv = (long["moe"].abs() / 1.645 / long["value"].abs()).to_numpy(dtype=float)
+    long["cv_pct"] = cv * 100
+    long["cv_tier"] = np.select(
+        [~np.isfinite(cv), cv < 0.12, cv < 0.40],
+        ["Undetermined", "Reliable", "Use with caution"],
+        default="Unreliable",
+    )
     return long[["year", "indicator", "GEOID", "NAME", "cv_pct", "cv_tier"]].copy()
 
 
@@ -295,33 +483,30 @@ def compute_evidence_grades(
     Grade hierarchy (strongest → weakest):
       Robust → FDR-significant → Nominal only → No cluster → Unreliable estimate
     """
-    loc = local[["year", "indicator", "GEOID", "NAME", "cluster_raw", "cluster_fdr"]].copy()
+    cols = ["year", "indicator", "GEOID", "NAME", "cluster_raw", "cluster_fdr"]
+    loc = local[cols + (["value"] if "value" in local.columns else [])].copy()
     stab_cols = [c for c in ("year", "indicator", "GEOID", "cluster_analytic",
                               "share_draws_same_raw_class") if c in stab.columns]
     merged = loc.merge(cv_tiers[["year", "indicator", "GEOID", "cv_tier"]],
                        on=["year", "indicator", "GEOID"], how="left")
     if len(stab_cols) >= 3:
         merged = merged.merge(stab[stab_cols], on=["year", "indicator", "GEOID"], how="left")
-    else:
-        merged["cluster_analytic"] = None
-        merged["share_draws_same_raw_class"] = float("nan")
+    for col, empty in (("cluster_analytic", None), ("share_draws_same_raw_class", float("nan"))):
+        if col not in merged.columns:
+            merged[col] = empty
 
-    def _grade(row: pd.Series) -> str:
-        if row.get("cv_tier") == "Unreliable":
-            return "Unreliable estimate"
-        fdr_sig = row.get("cluster_fdr", "Not significant") != "Not significant"
-        raw_sig = row.get("cluster_raw", "Not significant") != "Not significant"
-        analytic_ok = row.get("cluster_analytic") == row.get("cluster_fdr")
-        stable = float(row.get("share_draws_same_raw_class") or 0.0) >= 0.9
-        if fdr_sig and analytic_ok and stable:
-            return "Robust"
-        if fdr_sig:
-            return "FDR-significant"
-        if raw_sig:
-            return "Nominal only"
-        return "No cluster"
-
-    merged["grade"] = merged.apply(_grade, axis=1)
+    # A county whose estimate the ACS does not publish cannot be classified either.
+    no_estimate = merged["value"].isna() if "value" in merged.columns else False
+    unreliable = merged["cv_tier"].eq("Unreliable").fillna(False) | no_estimate
+    fdr_sig = merged["cluster_fdr"].ne("Not significant") & merged["cluster_fdr"].notna()
+    raw_sig = merged["cluster_raw"].ne("Not significant") & merged["cluster_raw"].notna()
+    analytic_ok = merged["cluster_analytic"].eq(merged["cluster_fdr"]).fillna(False)
+    stable = merged["share_draws_same_raw_class"].astype(float).fillna(0.0) >= 0.9
+    merged["grade"] = np.select(
+        [unreliable, fdr_sig & analytic_ok & stable, fdr_sig, raw_sig],
+        ["Unreliable estimate", "Robust", "FDR-significant", "Nominal only"],
+        default="No cluster",
+    )
     keep = ["year", "indicator", "GEOID", "NAME", "cv_tier", "cluster_raw",
             "cluster_fdr", "cluster_analytic", "share_draws_same_raw_class", "grade"]
     return merged[[c for c in keep if c in merged.columns]].copy()
@@ -354,92 +539,115 @@ def compute_correlogram(
     return pd.DataFrame(rows)
 
 
+def bivariate_pairs(indicators: list[str]) -> list[tuple[str, str]]:
+    """Every unordered pair of indicators, in the order the R pipeline generates them
+    (combn(INDICATORS$name, 2)): the first of each pair is the focal variable."""
+    return list(itertools.combinations([v for v in indicators if v not in _BVLISA_EXCLUDE], 2))
+
+
+def bivariate_lisa_pair(
+    x: pd.Series,
+    y: pd.Series,
+    neighbors: pd.DataFrame,
+    n_perm: int = 999,
+    seed: int = 42,
+    alpha: float = 0.05,
+) -> pd.DataFrame:
+    """Bivariate local Moran's I for one pair of indicators in one ACS window.
+
+    I_i = z_x[i] * (mean of z_y over i's neighbours), row-standardised queen weights.
+    `x` and `y` are indexed by GEOID. The permutation test shuffles z_y over the counties
+    999 times; p-values are two-sided and Benjamini-Hochberg adjusted across the counties.
+    A county without a value for either indicator, or left without any neighbour that has
+    both, is returned as "Not significant" with missing statistics.
+
+    Returns one row per GEOID of `x`: GEOID, local_I, p_value, p_fdr, quadrant, cluster_raw, cluster_fdr.
+    """
+    geoids = [str(g) for g in x.index]
+    xv = x.to_numpy(dtype=float)
+    yv = y.reindex(x.index).to_numpy(dtype=float)
+    out = pd.DataFrame({
+        "GEOID": geoids, "local_I": np.nan, "p_value": np.nan, "p_fdr": np.nan,
+        "quadrant": None, "cluster_raw": "Not significant", "cluster_fdr": "Not significant",
+    })
+    valid = np.isfinite(xv) & np.isfinite(yv)
+    pos = {g: i for i, g in enumerate(geoids)}
+    nb = neighbors[neighbors["GEOID"].isin(pos) & neighbors["neighbor"].isin(pos)]
+    src = nb["GEOID"].map(pos).to_numpy(dtype=int)
+    dst = nb["neighbor"].map(pos).to_numpy(dtype=int)
+    link = valid[src] & valid[dst]                       # links between counties that both have data
+    src, dst = src[link], dst[link]
+    n = len(geoids)
+    use = valid & (np.bincount(src, minlength=n) > 0)    # ... and that keep at least one neighbour
+    if use.sum() < 4:
+        return out
+    idx = np.flatnonzero(use)
+    sub = {g: k for k, g in enumerate(idx)}
+    keep = use[src] & use[dst]
+    s_i = np.array([sub[i] for i in src[keep]], dtype=int)
+    d_i = np.array([sub[i] for i in dst[keep]], dtype=int)
+    m = len(idx)
+    w = np.zeros((m, m))
+    w[s_i, d_i] = 1.0
+    deg = w.sum(axis=1, keepdims=True)
+    w = np.divide(w, deg, out=np.zeros_like(w), where=deg > 0)
+
+    sx, sy = xv[idx].std(ddof=1), yv[idx].std(ddof=1)
+    if not (sx > 0 and sy > 0):
+        return out
+    zx = (xv[idx] - xv[idx].mean()) / sx
+    zy = (yv[idx] - yv[idx].mean()) / sy
+    lag = w @ zy
+    obs = zx * lag
+    rng = np.random.default_rng(seed)
+    perms = rng.permuted(np.tile(zy, (n_perm, 1)), axis=1)          # n_perm x m
+    sim = (perms @ w.T) * zx                                         # each row: local statistics of one shuffle
+    p = ((np.abs(sim) >= np.abs(obs)).sum(axis=0) + 1) / (n_perm + 1)
+    p_fdr = _bh_fdr(p)
+    quad = np.array([_bv_quadrant(a, b) for a, b in zip(zx, lag)], dtype=object)
+
+    out.loc[idx, "local_I"] = obs
+    out.loc[idx, "p_value"] = p
+    out.loc[idx, "p_fdr"] = p_fdr
+    out.loc[idx, "quadrant"] = quad
+    out.loc[idx, "cluster_raw"] = np.where(p < alpha, quad, "Not significant")
+    out.loc[idx, "cluster_fdr"] = np.where(p_fdr < alpha, quad, "Not significant")
+    return out
+
+
 def compute_bivariate_lisa(
     ind: pd.DataFrame,
     nb: pd.DataFrame,
     pairs: list[tuple[str, str]] | None = None,
     n_perm: int = 499,
 ) -> pd.DataFrame:
-    """Bivariate local Moran's I for indicator pairs.
+    """Bivariate local Moran's I for many indicator pairs and every ACS window in `ind`.
 
-    BV_I_i = z_x[i] * Σ_j w_ij * z_y[j]  (row-standardised weights)
-    Permutation test permutes z_y; p-values are BH FDR-adjusted.
+    A convenience wrapper around bivariate_lisa_pair(); the app itself computes one pair at a
+    time. `pairs` defaults to every unordered pair of the indicator columns of `ind`.
 
     Returns columns: year, x_var, y_var, pair_label, GEOID, NAME,
                      local_I, p_value, p_fdr, quadrant, cluster_raw, cluster_fdr.
     """
-    long = _ind_long(ind)
-    # Detect available indicator names from the data
-    available = sorted(long["indicator"].unique())
+    columns = ["year", "x_var", "y_var", "pair_label", "GEOID", "NAME",
+               "local_I", "p_value", "p_fdr", "quadrant", "cluster_raw", "cluster_fdr"]
+    available = [c for c in ind.columns
+                 if c not in ("year", "GEOID", "NAME", "pop") and not c.endswith("_moe")]
     if pairs is None:
-        # Auto-generate all unique unordered pairs, excluding log-transformed duplicates
-        candidates = [ind for ind in available if ind not in _BVLISA_EXCLUDE]
-        pairs = list(itertools.combinations(candidates, 2))
+        pairs = bivariate_pairs(available)
     else:
-        avail_set = set(available)
-        pairs = [(x, y) for x, y in pairs if x in avail_set and y in avail_set]
-    if not pairs:
-        return pd.DataFrame(columns=[
-            "year", "x_var", "y_var", "pair_label", "GEOID", "NAME",
-            "local_I", "p_value", "p_fdr", "quadrant", "cluster_raw", "cluster_fdr"])
-
-    rng = np.random.default_rng(42)
-    name_map = (long[["GEOID", "NAME"]].drop_duplicates()
-                .set_index("GEOID")["NAME"].to_dict())
-
-    # Build row-standardised weight arrays once (order 1 neighbours)
-    all_geoids = sorted(long["GEOID"].unique())
-    pos = {g: i for i, g in enumerate(all_geoids)}
-    n = len(all_geoids)
-    nb_valid = nb[nb["GEOID"].isin(pos) & nb["neighbor"].isin(pos)]
-    src = np.array([pos[g] for g in nb_valid["GEOID"]])
-    dst = np.array([pos[g] for g in nb_valid["neighbor"]])
-    n_nb = np.bincount(src, minlength=n).astype(float)
-    n_nb[n_nb == 0] = 1.0
-
-    rows: list[dict] = []
-    for year, gy in long.groupby("year"):
-        wide = gy.pivot(index="GEOID", columns="indicator", values="value").reindex(all_geoids)
-
+        pairs = [(a, b) for a, b in pairs if a in available and b in available]
+    frames = []
+    for year, gy in ind.groupby("year"):
+        gy = gy.set_index("GEOID")
         for x_var, y_var in pairs:
-            if x_var not in wide.columns or y_var not in wide.columns:
-                continue
-            pair_label = f"{x_var} × {y_var}"
-            x = wide[x_var].to_numpy(dtype=float, na_value=np.nan)
-            y = wide[y_var].to_numpy(dtype=float, na_value=np.nan)
-            valid = ~(np.isnan(x) | np.isnan(y))
-            if valid.sum() < 10:
-                continue
-
-            xm, xs = x[valid].mean(), x[valid].std(ddof=1)
-            ym, ys = y[valid].mean(), y[valid].std(ddof=1)
-            zx = np.where(valid, (x - xm) / (xs or 1.0), 0.0)
-            zy = np.where(valid, (y - ym) / (ys or 1.0), 0.0)
-
-            def _bv_local(zy_v: np.ndarray) -> np.ndarray:
-                lag = np.bincount(src, weights=zy_v[dst], minlength=n) / n_nb
-                return zx * lag
-
-            obs = _bv_local(zy)
-            sim = np.column_stack([_bv_local(rng.permutation(zy)) for _ in range(n_perm)])
-            p_vals = ((np.abs(sim) >= np.abs(obs[:, None])).sum(axis=1) + 1) / (n_perm + 1)
-            p_fdr = _bh_fdr(p_vals)
-
-            lag_zy_obs = np.bincount(src, weights=zy[dst], minlength=n) / n_nb
-            for i, geoid in enumerate(all_geoids):
-                if not valid[i]:
-                    continue
-                li = float(obs[i])
-                p = float(p_vals[i])
-                pf = float(p_fdr[i])
-                q = _bv_quadrant(float(zx[i]), float(lag_zy_obs[i]))
-                rows.append({
-                    "year": year, "x_var": x_var, "y_var": y_var,
-                    "pair_label": pair_label, "GEOID": geoid,
-                    "NAME": name_map.get(geoid, ""),
-                    "local_I": li, "p_value": p, "p_fdr": pf,
-                    "quadrant": q,
-                    "cluster_raw": q if p < 0.05 else "Not significant",
-                    "cluster_fdr": q if pf < 0.05 else "Not significant",
-                })
-    return pd.DataFrame(rows)
+            res = bivariate_lisa_pair(gy[x_var], gy[y_var], nb, n_perm=n_perm)
+            res.insert(0, "pair_label", f"{x_var} × {y_var}")
+            res.insert(0, "y_var", y_var)
+            res.insert(0, "x_var", x_var)
+            res.insert(0, "year", year)
+            res["NAME"] = res["GEOID"].map(gy["NAME"]) if "NAME" in gy.columns else ""
+            frames.append(res[columns])
+    if not frames:
+        return pd.DataFrame(columns=columns)
+    return pd.concat(frames, ignore_index=True)

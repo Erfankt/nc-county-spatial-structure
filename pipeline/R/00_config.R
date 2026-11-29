@@ -1,5 +1,9 @@
-# 00_config.R -- shared configuration for the NC county spatial-structure analysis
-# Run everything from the REPOSITORY ROOT:  Rscript pipeline/run_all.R
+# 00_config.R -- shared configuration for the county spatial-structure analysis of one U.S. state
+# Run everything from the REPOSITORY ROOT:  Rscript pipeline/run_all.R NC
+#
+# The state is read from the STATE environment variable (two-letter abbreviation, FIPS code or
+# full name). run_all.R sets it from the command line; to run a single step for one state:
+#   STATE=TX Rscript pipeline/R/02_spatial_structure.R        (Windows cmd:  set STATE=TX  first)
 
 suppressPackageStartupMessages({
   library(sf)
@@ -12,14 +16,73 @@ suppressPackageStartupMessages({
   library(spatialreg)
 })
 
+# ---- State ---------------------------------------------------------------------
+# The 50 states and the District of Columbia. Kept in sync with STATE_NAMES in app/analysis.py
+# (tests/test_analysis.py checks that the two lists agree).
+STATE_TABLE <- tibble::tribble(
+  ~abbr, ~fips, ~name,
+  "AL", "01", "Alabama",        "AK", "02", "Alaska",         "AZ", "04", "Arizona",
+  "AR", "05", "Arkansas",       "CA", "06", "California",     "CO", "08", "Colorado",
+  "CT", "09", "Connecticut",    "DE", "10", "Delaware",       "DC", "11", "District of Columbia",
+  "FL", "12", "Florida",        "GA", "13", "Georgia",        "HI", "15", "Hawaii",
+  "ID", "16", "Idaho",          "IL", "17", "Illinois",       "IN", "18", "Indiana",
+  "IA", "19", "Iowa",           "KS", "20", "Kansas",         "KY", "21", "Kentucky",
+  "LA", "22", "Louisiana",      "ME", "23", "Maine",          "MD", "24", "Maryland",
+  "MA", "25", "Massachusetts",  "MI", "26", "Michigan",       "MN", "27", "Minnesota",
+  "MS", "28", "Mississippi",    "MO", "29", "Missouri",       "MT", "30", "Montana",
+  "NE", "31", "Nebraska",       "NV", "32", "Nevada",         "NH", "33", "New Hampshire",
+  "NJ", "34", "New Jersey",     "NM", "35", "New Mexico",     "NY", "36", "New York",
+  "NC", "37", "North Carolina", "ND", "38", "North Dakota",   "OH", "39", "Ohio",
+  "OK", "40", "Oklahoma",       "OR", "41", "Oregon",         "PA", "42", "Pennsylvania",
+  "RI", "44", "Rhode Island",   "SC", "45", "South Carolina", "SD", "46", "South Dakota",
+  "TN", "47", "Tennessee",      "TX", "48", "Texas",          "UT", "49", "Utah",
+  "VT", "50", "Vermont",        "VA", "51", "Virginia",       "WA", "53", "Washington",
+  "WV", "54", "West Virginia",  "WI", "55", "Wisconsin",      "WY", "56", "Wyoming"
+)
+DEFAULT_STATE <- "NC"
+
+# Accepts "TX", "tx", "48" or "Texas"; returns list(abbr, fips, name) or stops with a clear message.
+resolve_state <- function(x) {
+  x0  <- trimws(as.character(x))
+  hit <- which(toupper(x0) == STATE_TABLE$abbr | x0 == STATE_TABLE$fips |
+                 tolower(x0) == tolower(STATE_TABLE$name))
+  if (length(hit) != 1) {
+    stop("Unknown state '", x, "'. Use a two-letter abbreviation such as NC, TX or DC ",
+         "(the 50 states and the District of Columbia are supported).", call. = FALSE)
+  }
+  as.list(STATE_TABLE[hit, ])
+}
+STATE <- resolve_state(Sys.getenv("STATE", unset = DEFAULT_STATE))
+
 # ---- Analysis parameters ------------------------------------------------------
+# The Monte Carlo sizes can be lowered for a fast trial build of a new state, either one by one
+# (N_SIM, STAB_PERM, N_PERM environment variables) or together with QUICK=1 / `run_all.R --quick`.
+# Whatever was used is written to the state's metadata.json, and the app labels quick builds.
+env_int <- function(name, default) {
+  v <- suppressWarnings(as.integer(Sys.getenv(name, unset = "")))
+  if (is.na(v) || v < 1) default else v
+}
+QUICK  <- identical(Sys.getenv("QUICK"), "1")
+
 YEARS  <- c(2012, 2017, 2022)  # ACS 5-year end years -> non-overlapping windows 2008-12, 2013-17, 2018-22
 SEED   <- 42
-N_SIM  <- 500                  # Monte Carlo draws for the margin-of-error stability analysis
-STAB_PERM <- 999               # permutations per draw inside the stability loop
-N_PERM <- 9999                 # permutations for Moran's I inference
+N_SIM     <- env_int("N_SIM",     if (QUICK) 50L  else 500L)   # Monte Carlo draws for the margin-of-error stability analysis
+STAB_PERM <- env_int("STAB_PERM", if (QUICK) 199L else 999L)   # permutations per draw inside the stability loop
+N_PERM    <- env_int("N_PERM",    if (QUICK) 999L else 9999L)  # permutations for Moran's I inference
 ALPHA  <- 0.05
 Z90    <- 1.645                # ACS margins of error are published at the 90% confidence level
+
+# Neighbour-based statistics need enough counties to mean anything. Below MIN_COUNTIES_SPATIAL
+# (DC, Delaware, Hawaii, Rhode Island, Connecticut) the permutation distribution is too coarse to
+# reach significance and 8-nearest-neighbour weights are not even defined, so only the values are
+# exported. The regression models have up to 12 coefficients and are skipped below
+# MIN_COUNTIES_MODELS.
+MIN_COUNTIES_SPATIAL <- 10
+MIN_COUNTIES_MODELS  <- 30
+
+# Worker processes for the two slow, embarrassingly parallel steps (margin-of-error stability and
+# bivariate LISA). Results are identical for any value, including 1 (see 02_spatial_structure.R).
+N_CORES <- env_int("N_CORES", max(1L, min(4L, parallel::detectCores() - 1L), na.rm = TRUE))
 
 # ---- ACS variables: detail tables (B/C-prefix) -------------------------------
 # Pulled together via get_acs(variables = ACS_VARS); tidycensus hits the
@@ -123,7 +186,20 @@ INDICATORS <- tibble::tibble(
               TRUE, TRUE, TRUE, TRUE)
 )
 
-# ---- Output folders -----------------------------------------------------------
-for (d in c("data/derived", "outputs/tables", "outputs/figures")) {
-  dir.create(d, recursive = TRUE, showWarnings = FALSE)
+# ---- Folders: everything is kept per state --------------------------------------
+#   data/derived/<ST>/      downloaded ACS estimates and county boundaries   (git-ignored)
+#   outputs/<ST>/tables|figures/   full result tables and figures            (git-ignored)
+#   app/data/<ST>/          the small files the web app reads                (tracked in git)
+DIR_DERIVED <- file.path("data", "derived", STATE$abbr)
+DIR_TABLES  <- file.path("outputs", STATE$abbr, "tables")
+DIR_FIGURES <- file.path("outputs", STATE$abbr, "figures")
+DIR_APP     <- file.path("app", "data", STATE$abbr)
+derived_path <- function(f) file.path(DIR_DERIVED, f)
+tab_path     <- function(f) file.path(DIR_TABLES, f)
+fig_path     <- function(f) file.path(DIR_FIGURES, f)
+app_path     <- function(f) file.path(DIR_APP, f)
+
+# Called by the steps that write (01-03); reading the configuration alone creates nothing.
+ensure_dirs <- function() {
+  for (d in c(DIR_DERIVED, DIR_TABLES, DIR_FIGURES)) dir.create(d, recursive = TRUE, showWarnings = FALSE)
 }

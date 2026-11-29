@@ -1,7 +1,11 @@
-# 01_data.R -- pull ACS 5-year county data for NC (with margins of error) for several years
-# Output: data/derived/nc_county_indicators.rds / .csv, data/derived/nc_county_geometry.rds
+# 01_data.R -- pull ACS 5-year county data for one state (with margins of error) for several years
+# Output: data/derived/<ST>/county_indicators.rds / .csv, data/derived/<ST>/county_geometry.rds
+#
+# The state comes from the STATE environment variable (see 00_config.R).
 
 source("pipeline/R/00_config.R")
+source("pipeline/R/helpers.R")
+ensure_dirs()
 
 # Only the download step needs the Census packages and an API key, so steps 02-04 run offline.
 suppressPackageStartupMessages({ library(tidycensus); library(tigris) })
@@ -16,11 +20,13 @@ if (identical(key, "")) {
 }
 census_api_key(key)
 
+message("=== ", STATE$name, " (", STATE$abbr, "): downloading ACS 5-year estimates ===")
+
 # Detail tables (B/C-prefix) -- one endpoint, pulled together as before.
 pull_year_detail <- function(yr) {
   message("Downloading ACS 5-year ", yr, " (detail tables) ...")
   get_acs(
-    geography = "county", state = "NC", variables = ACS_VARS,
+    geography = "county", state = STATE$abbr, variables = ACS_VARS,
     year = yr, survey = "acs5", output = "wide"
   ) %>% mutate(year = yr)
 }
@@ -39,7 +45,7 @@ subject_vars_for_year <- function(yr) {
 pull_year_subject <- function(yr) {
   message("Downloading ACS 5-year ", yr, " (subject tables) ...")
   get_acs(
-    geography = "county", state = "NC", variables = subject_vars_for_year(yr),
+    geography = "county", state = STATE$abbr, variables = subject_vars_for_year(yr),
     year = yr, survey = "acs5", output = "wide"
   ) %>% select(-NAME) %>% mutate(year = yr)
 }
@@ -48,7 +54,7 @@ pull_year_subject <- function(yr) {
 pull_year_profile <- function(yr) {
   message("Downloading ACS 5-year ", yr, " (profile tables) ...")
   get_acs(
-    geography = "county", state = "NC", variables = PROFILE_VARS,
+    geography = "county", state = STATE$abbr, variables = PROFILE_VARS,
     year = yr, survey = "acs5", output = "wide"
   ) %>% select(-NAME) %>% mutate(year = yr)
 }
@@ -61,9 +67,10 @@ raw <- raw_detail %>%
   left_join(raw_subject, by = c("GEOID", "year")) %>%
   left_join(raw_profile, by = c("GEOID", "year"))
 
-# Root-sum-of-squares MOE for a sum of estimates (row-wise)
-moe_rowsum <- function(...) sqrt(rowSums(cbind(...)^2))
-
+# Margins of error of the derived shares: moe_prop() is tidycensus's implementation of the Census
+# Bureau's formula; moe_rowsum() and moe_controlled() are in helpers.R. A total that the Bureau
+# publishes without a margin of error because it is a controlled estimate (county population)
+# enters as a denominator with a margin of zero.
 ind <- raw %>%
   transmute(
     GEOID, NAME, year,
@@ -96,7 +103,7 @@ ind <- raw %>%
       popE,
       moe_rowsum(age_m65_66M, age_m67_69M, age_m70_74M, age_m75_79M, age_m80_84M, age_m85pM,
                  age_f65_66M, age_f67_69M, age_f70_74M, age_f75_79M, age_f80_84M, age_f85pM),
-      popM
+      moe_controlled(popE, popM)
     ),
 
     med_gross_rent = med_gross_rentE, med_gross_rent_moe = med_gross_rentM,
@@ -108,10 +115,12 @@ ind <- raw %>%
     ),
 
     pct_seasonal_units = vacant_seasonalE / vacant_totalE,
-    pct_seasonal_units_moe = moe_prop(vacant_seasonalE, vacant_totalE, vacant_seasonalM, vacant_totalM),
+    pct_seasonal_units_moe = moe_prop(vacant_seasonalE, vacant_totalE, vacant_seasonalM,
+                                      moe_controlled(vacant_totalE, vacant_totalM)),
 
     pct_mobile_homes = units_mobileE / units_totalE,
-    pct_mobile_homes_moe = moe_prop(units_mobileE, units_totalE, units_mobileM, units_totalM),
+    pct_mobile_homes_moe = moe_prop(units_mobileE, units_totalE, units_mobileM,
+                                    moe_controlled(units_totalE, units_totalM)),
 
     pct_zero_vehicle = veh_zeroE / veh_totalE,
     pct_zero_vehicle_moe = moe_prop(veh_zeroE, veh_totalE, veh_zeroM, veh_totalM),
@@ -124,20 +133,88 @@ ind <- raw %>%
     pct_manufacturing = pct_manufE / 100, pct_manufacturing_moe = pct_manufM / 100,
 
     pct_foreign_born = foreign_bornE / foreign_totalE,
-    pct_foreign_born_moe = moe_prop(foreign_bornE, foreign_totalE, foreign_bornM, foreign_totalM),
+    pct_foreign_born_moe = moe_prop(foreign_bornE, foreign_totalE, foreign_bornM,
+                                    moe_controlled(foreign_totalE, foreign_totalM)),
 
     pct_black = race_blackE / race_totalE,
-    pct_black_moe = moe_prop(race_blackE, race_totalE, race_blackM, race_totalM)
-  )
+    pct_black_moe = moe_prop(race_blackE, race_totalE, race_blackM,
+                             moe_controlled(race_totalE, race_totalM))
+  ) %>%
+  # A share with an empty denominator (no renters at all, say) is 0/0: record it as missing.
+  mutate(across(where(is.numeric), ~ ifelse(is.finite(.x), .x, NA_real_)))
 
-# County geometry (cartographic boundary), projected to NC State Plane (meters)
-geom <- counties(state = "NC", cb = TRUE, year = 2022) %>%
-  select(GEOID, NAME) %>%
-  st_transform(32119) %>%
-  arrange(GEOID)
+# ---- County boundaries --------------------------------------------------------------------
+# Cartographic boundary files (1:500,000). ACS estimates for a window are tabulated for the
+# counties and county-equivalents that existed at the end of that window, and a few states
+# changed theirs between the windows used here: Connecticut's nine planning regions replaced
+# its eight counties in the 2022 data; Alaska split the Valdez-Cordova Census Area in 2019 and
+# recoded Wade Hampton (now Kusilvak) in 2015; Shannon County, SD became Oglala Lakota County
+# in 2015; Bedford city, VA was absorbed by Bedford County in 2013. So:
+#   * every window whose county list equals the latest one is analysed on the latest boundary
+#     file -- in most states that is all three windows;
+#   * a window with a different county list is analysed on the boundary file of its own vintage.
+# The Census Bureau dates boundaries at January 1 of the reference year. Cartographic boundary
+# county files exist for 2013 onward, and no county changed during 2012, so the 2013 file
+# serves the 2008-2012 window.
+CB_FIRST_YEAR <- 2013
+geom_vintage  <- function(yr) max(yr, CB_FIRST_YEAR)
 
-stopifnot(nrow(geom) == 100, all(geom$GEOID %in% ind$GEOID))
+cb_cache <- list()
+load_cb <- function(vintage) {
+  k <- as.character(vintage)
+  if (is.null(cb_cache[[k]])) {
+    message("Downloading county boundaries (cartographic boundary file, ", vintage, ") ...")
+    cb_cache[[k]] <<- counties(state = STATE$abbr, cb = TRUE, year = vintage) %>%
+      select(GEOID, NAME) %>%
+      arrange(GEOID)
+  }
+  cb_cache[[k]]
+}
 
-saveRDS(ind,  "data/derived/nc_county_indicators.rds")
-write_csv(ind, "data/derived/nc_county_indicators.csv")
-saveRDS(geom, "data/derived/nc_county_geometry.rds")
+latest_vintage <- geom_vintage(max(YEARS))
+crs_state      <- state_crs(load_cb(latest_vintage))   # one projection for every window of the state
+
+geoms   <- list()
+vintage <- integer(0)
+for (yr in YEARS) {
+  ids <- sort(unique(ind$GEOID[ind$year == yr]))
+  v   <- latest_vintage
+  if (!setequal(ids, load_cb(v)$GEOID)) {
+    own <- tryCatch(load_cb(geom_vintage(yr)), error = function(e) {
+      warning(STATE$abbr, " ", yr, ": could not load the ", geom_vintage(yr), " boundary file (",
+              conditionMessage(e), ").", call. = FALSE, immediate. = TRUE)
+      NULL
+    })
+    if (!is.null(own)) v <- geom_vintage(yr)
+  }
+  g <- load_cb(v)
+  if (!setequal(ids, g$GEOID)) {
+    # Not expected. If a boundary file and the ACS county list still disagree (or the window's own
+    # boundary file could not be loaded), analyse the counties present in both and say so.
+    common <- intersect(ids, g$GEOID)
+    if (!length(common)) {
+      stop(STATE$name, " ", yr, ": the ", v, " boundary file and the ACS share no county codes.", call. = FALSE)
+    }
+    warning(STATE$abbr, " ", yr, ": the ", v, " boundary file and the ACS county list differ (",
+            length(setdiff(ids, g$GEOID)), " ACS-only, ", length(setdiff(g$GEOID, ids)),
+            " boundary-only); keeping the ", length(common), " counties present in both.",
+            call. = FALSE, immediate. = TRUE)
+    g   <- g[g$GEOID %in% common, ]
+    ind <- ind[!(ind$year == yr & !(ind$GEOID %in% common)), ]
+  }
+  geoms[[as.character(yr)]] <- st_transform(g, crs_state)
+  vintage[as.character(yr)] <- as.integer(v)
+}
+attr(geoms, "vintage") <- vintage
+
+stopifnot(
+  all(vapply(geoms, nrow, integer(1)) >= 1),
+  all(vapply(YEARS, function(yr) setequal(geom_of(geoms, yr)$GEOID, ind$GEOID[ind$year == yr]), logical(1))),
+  all(substr(ind$GEOID, 1, 2) == STATE$fips)
+)
+message(STATE$name, ": ", paste0(names(geoms), " = ", vapply(geoms, nrow, integer(1)), " counties (boundaries ",
+                                 vintage, ")", collapse = "; "))
+
+saveRDS(ind,   derived_path("county_indicators.rds"))
+write_csv(ind, derived_path("county_indicators.csv"))
+saveRDS(geoms, derived_path("county_geometry.rds"))
