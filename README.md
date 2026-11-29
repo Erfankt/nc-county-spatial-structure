@@ -105,7 +105,7 @@ Census API (tidycensus) + cartographic boundary files (tigris)
 
 `pipeline/run_all.R` runs the four steps for each requested state.
 
-- **Local clusters.** Local Moran's I with conditional permutation p-values; the headline classification uses Benjamini-Hochberg FDR correction because all of a state's counties are tested at once. Unadjusted clusters are shown for comparison.
+- **Local clusters.** Local Moran's I with conditional permutation p-values; the headline classification uses Benjamini-Hochberg FDR correction because all of a state's counties are tested at once.
 - **Spatial weights.** Queen contiguity, row-standardised, on the Census Bureau's 1:500,000 cartographic boundaries projected to an equal-area projection centred on the state.
 - **Sampling error.** Each county estimate is redrawn 500 times from Normal(estimate, (MOE / 1.645)^2) (ACS margins of error are 90% intervals), then local Moran's I is recomputed. Ratio indicators carry propagated margins of error. Totals that the Census Bureau controls to its own population and housing estimates (county population above all) are published without a margin of error; following the Bureau's guidance, that margin is taken as zero when such a total is the denominator of a share.
 - **Evidence grade.** One label per county, indicator and window: *Robust* (FDR-significant, same label under the analytic test, stable in at least 90% of draws), *FDR-significant*, *Nominal only*, *No cluster*, or *Unreliable estimate* (coefficient of variation above 40%, or no estimate published).

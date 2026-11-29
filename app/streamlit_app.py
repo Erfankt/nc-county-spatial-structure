@@ -343,7 +343,7 @@ with tab_map:
 
     if D["full"]:
         view_opts = (["Evidence grade"] if D["evidence"] is not None else []) + \
-            ["Values", "Clusters (FDR-adjusted)", "Clusters (unadjusted)"]
+            ["Values", "Clusters (FDR-adjusted)"]
         view_help = (
             "**Evidence grade** \u2014 one trust label per county, combining FDR significance, "
             "agreement between the permutation and analytic tests, and resampling stability "
@@ -351,9 +351,7 @@ with tab_map:
             "**Values** \u2014 the raw indicator value itself, shaded continuously. No cluster "
             "testing involved.\n\n"
             "**Clusters (FDR-adjusted)** \u2014 hotspot/coldspot/outlier labels after correcting "
-            f"for testing all {n_counties} {unit} at once. The recommended cluster view.\n\n"
-            "**Clusters (unadjusted)** \u2014 the same cluster test at a flat 5% cutoff, with no "
-            "correction \u2014 includes false alarms that FDR adjustment would remove."
+            f"for testing all {n_counties} {unit} at once."
         )
     else:
         view_opts = ["Values"]
@@ -443,7 +441,7 @@ with tab_map:
             sub[col] = sub[col].fillna("Not significant")
         sub["FDR p"] = sub["p_fdr"].round(3)
         hover["FDR p"] = True
-    cl_col = "cluster_fdr" if view == "Clusters (FDR-adjusted)" else "cluster_raw"
+    cl_col = "cluster_fdr"
     map_kwargs = dict(geojson=W["geo"], locations="GEOID", featureidkey="properties.GEOID",
                       hover_name="NAME", map_style="white-bg", center=W["centre"], zoom=W["zoom"])
 
