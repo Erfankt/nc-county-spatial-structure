@@ -263,7 +263,8 @@ for (yr in YEARS) {
   tasks <- stab_tasks(yr)
   todo  <- Filter(function(t) t$testable, tasks)
   message("D. Margin-of-error stability, ", yr, ": ", length(todo), " indicators x ", N_SIM, " draws x ",
-          STAB_PERM, " permutations", if (parallel_stab) paste0(" on ", length(.pipeline_cl), " cores") else "", " ...")
+          STAB_PERM, " permutations", if (parallel_stab) paste0(" on ", length(.pipeline_cl), " cores") else "", " ...",
+          if (parallel_stab) "\n   (the slow step: a few minutes per window with no further output; it has not stalled)" else "")
   done <- if (parallel_stab) {
     par_lapply(.pipeline_cl, unname(todo), stability_task)
   } else {

@@ -22,10 +22,24 @@ census_api_key(key)
 
 message("=== ", STATE$name, " (", STATE$abbr, "): downloading ACS 5-year estimates ===")
 
+# The Census API now and then answers a valid request with a temporary server error ("There was an
+# error while running your query"). Try each request up to three times before giving up.
+get_acs_retry <- function(..., tries = 3) {
+  for (i in seq_len(tries)) {
+    res <- tryCatch(get_acs(...), error = function(e) e)
+    if (!inherits(res, "error")) return(res)
+    if (i < tries) {
+      message("   Census API error (", conditionMessage(res), "); trying again in ", 5 * i, " s ...")
+      Sys.sleep(5 * i)
+    }
+  }
+  stop(res)
+}
+
 # Detail tables (B/C-prefix) -- one endpoint, pulled together as before.
 pull_year_detail <- function(yr) {
   message("Downloading ACS 5-year ", yr, " (detail tables) ...")
-  get_acs(
+  get_acs_retry(
     geography = "county", state = STATE$abbr, variables = ACS_VARS,
     year = yr, survey = "acs5", output = "wide"
   ) %>% mutate(year = yr)
@@ -44,7 +58,7 @@ subject_vars_for_year <- function(yr) {
 
 pull_year_subject <- function(yr) {
   message("Downloading ACS 5-year ", yr, " (subject tables) ...")
-  get_acs(
+  get_acs_retry(
     geography = "county", state = STATE$abbr, variables = subject_vars_for_year(yr),
     year = yr, survey = "acs5", output = "wide"
   ) %>% select(-NAME) %>% mutate(year = yr)
@@ -53,7 +67,7 @@ pull_year_subject <- function(yr) {
 # Data profile tables (DP-prefix) -- also a separate endpoint.
 pull_year_profile <- function(yr) {
   message("Downloading ACS 5-year ", yr, " (profile tables) ...")
-  get_acs(
+  get_acs_retry(
     geography = "county", state = STATE$abbr, variables = PROFILE_VARS,
     year = yr, survey = "acs5", output = "wide"
   ) %>% select(-NAME) %>% mutate(year = yr)

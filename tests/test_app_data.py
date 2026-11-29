@@ -6,8 +6,6 @@ and cross-check the R and Python implementations of Moran's I. Every test runs o
 import sys
 from pathlib import Path
 
-import numpy as np
-import pandas as pd
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -213,7 +211,16 @@ def test_app_runs_for_every_state_and_selection():
     def widget(kind, label):
         return next(w for w in getattr(at, kind) if w.label == label)
 
-    assert list(widget("selectbox", "State").options) == [an.STATE_NAMES[s] for s in STATES]
+    # every state is offered; the ones without results are marked and can be calculated in the app
+    every = sorted(an.STATE_NAMES, key=an.STATE_NAMES.get)
+    assert list(widget("selectbox", "State").options) == [
+        an.STATE_NAMES[s] if s in STATES else f"{an.STATE_NAMES[s]} (not calculated)" for s in every]
+    missing = [s for s in every if s not in STATES]
+    if missing:
+        widget("selectbox", "State").set_value(missing[0]).run()
+        assert not at.exception, [e.value for e in at.exception]
+        assert any(b.label == f"Retrieve and calculate {an.STATE_NAMES[missing[0]]}" for b in at.button)
+        assert not at.get("plotly_chart")                     # nothing to map until it is calculated
     for state in STATES:
         widget("selectbox", "State").set_value(state).run()
         assert not at.exception, (state, [e.value for e in at.exception])
@@ -264,3 +271,24 @@ def test_maps_open_on_the_whole_state():
             centre, zoom = an.map_view(geo, height_px=layout["height"] - foot - layout["margin"]["t"])
             assert layout["map"]["zoom"] == pytest.approx(zoom), state
             assert layout["map"]["center"] == pytest.approx(centre), state
+
+
+def test_a_failed_calculation_is_explained(monkeypatch):
+    """If the Census services fail, the visitor sees why, and the app keeps working."""
+    import compute
+    from streamlit.testing.v1 import AppTest
+
+    every = sorted(an.STATE_NAMES, key=an.STATE_NAMES.get)
+    missing = [s for s in every if s not in STATES]
+    if not missing:
+        pytest.skip("every state has results")
+
+    def fail(*args, **kwargs):
+        raise compute.BuildError("Could not reach api.census.gov (simulated).")
+
+    monkeypatch.setattr(compute, "build_state", fail)
+    at = AppTest.from_file(str(ROOT / "app" / "streamlit_app.py"), default_timeout=120).run()
+    next(w for w in at.selectbox if w.label == "State").set_value(missing[0]).run()
+    next(b for b in at.button if b.label.startswith("Retrieve and calculate")).click().run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert any("could not be calculated" in e.value and "simulated" in e.value for e in at.error)

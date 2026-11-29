@@ -2,18 +2,24 @@
 
 Kept separate from the UI so the logic can be unit-tested and cross-checked against the R pipeline.
 
-Result files live in one folder per state, ``app/data/<ST>/``, written by ``pipeline/R/04_export.R``.
+Result files live in one folder per state: ``app/data/<ST>/`` (written by ``pipeline/R/04_export.R`` and
+committed to the repository) or, for a state retrieved and calculated in the app (``app/compute.py``),
+``<CACHE_ROOT>/<ST>/``.
 """
 from __future__ import annotations
 
 import itertools
 import json
+import os
+import tempfile
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
 DATA_ROOT = Path(__file__).parent / "data"
+# States calculated in the app are kept here while the server runs (set COUNTY_APP_CACHE to move it).
+CACHE_ROOT = Path(os.environ.get("COUNTY_APP_CACHE", Path(tempfile.gettempdir()) / "county-spatial-structure"))
 
 # The 50 states and the District of Columbia. Kept in sync with STATE_TABLE in
 # pipeline/R/00_config.R (tests/test_analysis.py checks that the two lists agree).
@@ -106,21 +112,29 @@ TERM_LABELS = {
 
 
 # ---------------------------------------------------------------- loading
-def state_dir(abbr: str, root: Path = DATA_ROOT) -> Path:
-    """Folder holding one state's result files."""
-    return Path(root) / abbr
+def _built(folder: Path) -> bool:
+    """A state's folder counts as built once it has metadata.json, which is written last."""
+    return (Path(folder) / "metadata.json").is_file()
 
 
-def available_states(root: Path = DATA_ROOT) -> list[str]:
-    """Abbreviations of the states whose results have been built, ordered by state name.
+def state_dir(abbr: str, root: Path | None = None) -> Path:
+    """Folder holding one state's result files.
 
-    A state counts as built once its folder contains metadata.json, which the pipeline writes last.
-    """
-    root = Path(root)
-    if not root.is_dir():
-        return []
-    found = [d.name for d in root.iterdir()
-             if d.is_dir() and d.name in STATE_NAMES and (d / "metadata.json").is_file()]
+    By default a calculation made in the app (CACHE_ROOT) is used when there is one, since it is newer than
+    the build in the repository (DATA_ROOT); otherwise the repository's folder."""
+    if root is not None:
+        return Path(root) / abbr
+    return CACHE_ROOT / abbr if _built(CACHE_ROOT / abbr) else DATA_ROOT / abbr
+
+
+def available_states(root: Path | None = None) -> list[str]:
+    """Abbreviations of the states that have results, ordered by state name: those in the repository and
+    those calculated in the app, or only those under `root` when it is given."""
+    roots = [Path(root)] if root is not None else [DATA_ROOT, CACHE_ROOT]
+    found = set()
+    for r in roots:
+        if r.is_dir():
+            found |= {d.name for d in r.iterdir() if d.is_dir() and d.name in STATE_NAMES and _built(d)}
     return sorted(found, key=STATE_NAMES.get)
 
 

@@ -1,17 +1,16 @@
 """County Spatial Structure explorer.
 
-Reads the result files written by the R pipeline (app/data/<ST>/, one folder per state) and lets you
-explore where a state's counties cluster, how that changed between ACS windows, and how much of it
-survives multiple-testing correction and ACS sampling error.
+Shows where a state's counties cluster on ACS indicators and how much of it survives multiple-testing
+correction and ACS sampling error. A state's results come from app/data/<ST>/ (built by the R pipeline and
+committed to the repository) or are retrieved and calculated in the app itself (app/compute.py) when a
+visitor asks for a state that has none yet.
 Run locally:  streamlit run app/streamlit_app.py
 """
 from __future__ import annotations
 
-import glob
 import os
-import shutil
-import subprocess
 import sys
+import threading
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -23,6 +22,7 @@ import plotly.io as pio
 import streamlit as st
 
 import analysis as an
+import compute
 
 st.set_page_config(page_title="County Spatial Structure", page_icon="\U0001f9ed", layout="wide")
 
@@ -219,22 +219,54 @@ def window(y: int) -> str:
     return f"{an.window_label(y)} (ACS {y})"
 
 
-STATES = an.available_states()
-if not STATES:
-    st.error("No state has been built yet. From the repository root, run "
-             "`Rscript pipeline/run_all.R NC` (any two-letter state abbreviation) to create app/data/NC/.")
-    st.stop()
+STATES = an.available_states()          # states with results: in the repository, or calculated in this app
+ALL_STATES = sorted(an.STATE_NAMES, key=an.STATE_NAMES.get)
 
 
-# ------------------------------------------------- refresh data (local only)
-def _find_rscript() -> str | None:
-    """Locate Rscript: PATH first, then common Windows install folders."""
-    exe = shutil.which("Rscript")
-    if exe:
-        return exe
-    candidates = sorted(glob.glob(r"C:\Program Files\R\R-*\bin\Rscript.exe")) + \
-        sorted(glob.glob(r"C:\Program Files (x86)\R\R-*\bin\Rscript.exe"))
-    return candidates[-1] if candidates else None
+# --------------------------------------- retrieve and calculate a state (runs on the server)
+def _census_key() -> str | None:
+    """The app owner's Census API key, from the Streamlit secrets; visitors never see it.
+    Without one the Census API still answers, but only a limited number of requests per day."""
+    try:
+        key = st.secrets.get("CENSUS_API_KEY")
+    except Exception:                     # no secrets configured
+        key = None
+    return key or os.environ.get("CENSUS_API_KEY") or None
+
+
+@st.cache_resource
+def _build_locks() -> dict:
+    """One lock per state, shared by all visitors, so that a state is never calculated twice at once."""
+    return {}
+
+
+def calculate(state: str) -> None:
+    """Download and analyse one state with a progress bar, then show it."""
+    name = an.STATE_NAMES[state]
+    lock = _build_locks().setdefault(state, threading.Lock())
+    if not lock.acquire(blocking=False):
+        st.info(f"{name} is being calculated for another visitor right now. It will be ready in a minute or "
+                "two: reload the page then.")
+        return
+    try:
+        bar = st.progress(0.0, text=f"Starting {name} ...")
+        compute.build_state(state, key=_census_key(),
+                            progress=lambda f, msg: bar.progress(min(max(f, 0.0), 1.0), text=msg))
+    except compute.BuildError as e:
+        st.error(f"{name} could not be calculated: {e}")
+        return
+    except Exception as e:                 # anything unexpected: say so, keep the app running
+        st.error(f"{name} could not be calculated ({type(e).__name__}: {e}).")
+        return
+    finally:
+        lock.release()
+    st.session_state["pending_state"] = state
+    st.rerun()
+
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def results_zip(state: str, stamp: float) -> bytes:
+    return compute.zip_folder(an.state_dir(state))
 
 
 # ------------------------------------------------------------- page
@@ -242,18 +274,50 @@ def _find_rscript() -> str | None:
 hero = st.container()
 (tab_map,) = st.tabs(["Map explorer"])
 
-# A state built from inside the app (see "Refresh Census data") is shown as soon as it is ready.
+
+def show_hero(title: str, subtitle: str) -> None:
+    hero.markdown(
+        f"""
+        <div class="fa-hero">
+          <h1>{title}</h1>
+          <p>{subtitle}</p>
+          <div class="fa-hero-rule"></div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+# A state calculated in this session is shown as soon as it is ready.
 if "pending_state" in st.session_state:
     st.session_state["state"] = st.session_state.pop("pending_state")
-if st.session_state.get("state") not in STATES:
-    st.session_state["state"] = "NC" if "NC" in STATES else STATES[0]
+if st.session_state.get("state") not in ALL_STATES:
+    st.session_state["state"] = "NC"
 
 # ------------------------------------------------------------ map explorer
 with tab_map:
     st.markdown('<div class="fa-controls-kicker">Map controls</div>', unsafe_allow_html=True)
-    c0, c1, c2, c3 = st.columns([1.5, 2.2, 2, 3])
+    c0, c1, c2, c3 = st.columns([1.8, 2.1, 2, 2.9])
     with c0:
-        state = st.selectbox("State", STATES, format_func=an.STATE_NAMES.get, key="state")
+        state = st.selectbox(
+            "State", ALL_STATES, key="state",
+            format_func=lambda a: an.STATE_NAMES[a] if a in STATES else f"{an.STATE_NAMES[a]} (not calculated)")
+
+    if state not in STATES:
+        state_name, unit = an.STATE_NAMES[state], an.county_term(state)
+        show_hero(f"Where do {state_name} {unit} cluster?",
+                  "Not calculated yet: the app can retrieve the data and calculate it now.")
+        st.info(
+            f"{state_name} has no results yet. The app can download its American Community Survey estimates and "
+            "county boundaries from the U.S. Census Bureau and run the same analysis as for the other states: "
+            "clusters with multiple-testing correction, a check against the margins of error, and evidence "
+            "grades. It takes about a minute, more for states with many counties. The results are then kept on "
+            "this server, for every visitor."
+        )
+        if st.button(f"Retrieve and calculate {state_name}", type="primary"):
+            calculate(state)
+        st.stop()
+
     stamp = _stamp(state)
     D = load_state(state, stamp)
     META = D["meta"]
@@ -299,16 +363,7 @@ with tab_map:
     else:
         hero_title = f"{state_name}: county indicators"
         hero_sub = "County socioeconomic indicators from the American Community Survey, with margins of error."
-    hero.markdown(
-        f"""
-        <div class="fa-hero">
-          <h1>{hero_title}</h1>
-          <p>{hero_sub}</p>
-          <div class="fa-hero-rule"></div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
+    show_hero(hero_title, hero_sub)
 
     if D["full"]:
         st.caption(
@@ -343,69 +398,22 @@ with tab_map:
     if notes:
         st.caption(" ".join(notes))
 
-    # The pipeline runner (and the Census API key field it needs) only ever renders
-    # when an R installation is actually found on this machine -- i.e. the author's
-    # own computer. A Streamlit Community Cloud deployment has no R runtime, so
-    # _find_rscript() always returns None there, and visitors see a plain note
-    # instead: no button, no API key field, nothing to run.
-    _auto_rscript = _find_rscript()
-    if _auto_rscript:
-        with st.expander("Refresh Census data (author only \u2014 runs locally)"):
+    # Where these results come from; recalculate from the Census API, or download to keep them.
+    built_here = META.get("built_by") == "app"
+    if built_here:
+        st.caption(f"Calculated in this app from the Census API on {META['built_at']}.")
+    with st.expander("Recalculate or download these results"):
+        if built_here:
             st.caption(
-                "Re-pulls every ACS variable for one state from the Census API and rebuilds its files in "
-                "app/data/<ST>/. This only works because R is installed on this machine; it never "
-                "appears for visitors to the deployed site."
+                "These results were retrieved and calculated in this app. They stay on the server until the app "
+                "restarts. To keep them for good, download them and add the folder to app/data/ in the repository."
             )
-            _repo_root = an.DATA_ROOT.parent.parent  # app/data -> app -> repo root
-            _all_states = list(an.STATE_NAMES)
-            build_state = st.selectbox(
-                "State to build", _all_states, index=_all_states.index(state),
-                format_func=lambda a: an.STATE_NAMES[a] + ("" if a in STATES else " (not built yet)"),
-            )
-            quick = st.checkbox(
-                "Quick preview build (far fewer permutations and draws; minutes instead of half an hour, "
-                "and labelled as a preview in the app)"
-            )
-            api_key = st.text_input(
-                "Census API key", type="password",
-                value=os.environ.get("CENSUS_API_KEY", ""),
-                help="Free key: https://api.census.gov/data/key_signup.html. "
-                     "Used only for this run, never written to disk or logged.",
-                key="census_api_key_input",
-            )
-            confirm = st.checkbox(
-                "I understand this calls the Census API and, at the full settings, takes roughly half an "
-                "hour per 100 counties on one core (less with several)"
-            )
-            if st.button("Run pipeline now", disabled=not (api_key and confirm)):
-                env = os.environ.copy()
-                env["CENSUS_API_KEY"] = api_key
-                cmd = [_auto_rscript, "pipeline/run_all.R", build_state] + (["--quick"] if quick else [])
-                log_lines: list[str] = []
-                log_box = st.empty()
-                log_box.code(f"Starting pipeline/run_all.R {build_state} ...")
-                try:
-                    proc = subprocess.Popen(
-                        cmd, cwd=str(_repo_root), env=env,
-                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                        text=True, bufsize=1,
-                    )
-                    for line in proc.stdout:
-                        log_lines.append(line.rstrip("\n"))
-                        log_box.code("\n".join(log_lines[-200:]) or "(no output yet)")
-                    proc.wait()
-                except FileNotFoundError:
-                    st.error(f"Couldn't run '{_auto_rscript}'.")
-                else:
-                    if proc.returncode == 0:
-                        st.success(f"Pipeline finished for {an.STATE_NAMES[build_state]}. Reloading data\u2026")
-                        st.cache_data.clear()
-                        st.session_state["pending_state"] = build_state
-                        st.rerun()
-                    else:
-                        st.error(f"Pipeline exited with code {proc.returncode}. See the log above.")
-    else:
-        st.caption(f"Data last refreshed {META['built_at']}.")
+            st.download_button(f"Download the {state_name} results (zip)", results_zip(state, stamp),
+                               file_name=f"{state}_county_spatial_structure.zip", mime="application/zip")
+        else:
+            st.caption("These results come from the project's R pipeline and are stored in the repository.")
+        if st.button(f"Recalculate {state_name} from the Census API"):
+            calculate(state)
     st.divider()
 
     # One row per county of this window's boundaries: value, margin of error and, where the state

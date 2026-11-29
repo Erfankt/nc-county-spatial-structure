@@ -4,7 +4,7 @@ Where do a state's counties cluster on socioeconomic conditions, how has that ch
 
 An R pipeline computes spatial autocorrelation (global and local Moran's I), checks every result against the margins of error published with the American Community Survey, and fits spatial regression models. A Streamlit app presents the results, one state at a time.
 
-The project started with North Carolina, which is the state the findings below describe. The pipeline and the app work for any of the 50 states and the District of Columbia: `Rscript pipeline/run_all.R TX` builds Texas, and every state that has been built shows up in the app's **State** selector.
+The project started with North Carolina, which is the state the findings below describe. The app works for any of the 50 states and the District of Columbia: pick a state that has no results yet and click **Retrieve and calculate**, and the app downloads its data from the Census Bureau and runs the analysis on the spot (about a minute). The R pipeline can build the same results offline, for the record or for the repository.
 
 **Live app:** <https://nc-county-spatial-structure.streamlit.app/>
 
@@ -33,7 +33,15 @@ pip install -r app/requirements.txt
 streamlit run app/streamlit_app.py
 ```
 
-Or double-click `start_app.bat` (Windows) / `start_app.command` (macOS). The app reads the committed result files in `app/data/<ST>/`, so it needs neither R nor a Census API key.
+Or double-click `start_app.bat` (Windows) / `start_app.command` (macOS). States with committed results (`app/data/<ST>/`) open immediately; any other state can be calculated from the app, which needs internet access and, preferably, a Census API key (see [States calculated in the app](#states-calculated-in-the-app)). Neither needs R.
+
+### States calculated in the app
+
+`app/compute.py` is a Python version of the parts of the pipeline the app shows: it downloads a state's ACS estimates (Census API) and cartographic boundary files, and computes local Moran's I with 9,999 permutations, the analytic test, FDR correction, the margin-of-error stability check (500 draws x 999 permutations) and the evidence grades. It writes the same files as the R export, into a folder on the server, where they stay for every visitor until the app restarts. **Recalculate or download these results** offers a zip of a state; unzipped into `app/data/` and committed, the state becomes permanent.
+
+The deterministic results are identical to the R pipeline: on the real North Carolina data, the neighbour lists, local Moran's I, the analytic-test labels and global Moran's I all match R/spdep (differences below 1e-13), and on ten test states with islands, county changes and suppressed estimates the indicators, boundaries and neighbours match exactly. Permutation p-values come from a different random-number generator, so cluster labels can differ for counties right at the significance cutoff (99.5% of North Carolina's county-indicator-window labels agree). To keep it fast, the stability check is run only for the counties whose grade it can decide (FDR-significant with the same label under the analytic test). The app does not fit the regression models or compute the correlogram.
+
+The app uses the owner's Census API key from the Streamlit secrets. Without a key the Census API still answers, but only a limited number of requests per day from one address.
 
 ### Build or rebuild a state (R 4.1+)
 
@@ -70,7 +78,7 @@ Three things differ from state to state and are handled automatically:
 ### Tests
 
 ```bash
-pip install -r requirements-dev.txt && pytest -q tests   # app logic, data contract for every built state, smoke test of the app
+pip install -r requirements-dev.txt && pytest -q tests   # app logic, in-app build (offline), data contract for every built state, smoke test
 Rscript tests/testthat.R                                  # spatial helpers on synthetic grids
 ```
 
@@ -92,6 +100,7 @@ Census API (tidycensus) + cartographic boundary files (tigris)
         |
  app/streamlit_app.py             Map explorer: state, indicator, ACS window; evidence grade, values or clusters;
                                   bivariate LISA for any pair of indicators
+ app/compute.py                   the same analysis in Python, run by the app for a state without results
 ```
 
 `pipeline/run_all.R` runs the four steps for each requested state.
@@ -106,7 +115,7 @@ Census API (tidycensus) + cartographic boundary files (tigris)
 ## Repository layout
 
 ```
-app/                    Streamlit app (streamlit_app.py), pure-pandas logic (analysis.py)
+app/                    Streamlit app (streamlit_app.py), pure-pandas logic (analysis.py), in-app build (compute.py)
 app/data/<ST>/          result files of one state (NC, TX, ...): the only data the app reads
 pipeline/               R pipeline: R/00_config ... R/04_export, run_all.R, install_packages.R
 tests/                  pytest (app + data contract) and testthat (spatial helpers)
@@ -123,8 +132,9 @@ The app is self-contained and uses only public Census-derived data, so it can be
 1. Push this repository to GitHub.
 2. Go to <https://share.streamlit.io>, choose **New app**, select the repository and branch, and set the main file path to `app/streamlit_app.py`.
 3. Streamlit Community Cloud installs `app/requirements.txt` automatically.
+4. In the app's **Settings → Secrets**, add your Census API key as `CENSUS_API_KEY = "your-key"`. It stays on the server; visitors never see it, and it is not in the repository.
 
-The deployed app has no R: to add or refresh a state, run the pipeline locally and push the new `app/data/<ST>/` folder.
+The deployed app has no R. States are calculated in the app on request; to make a state permanent, download it from the app (or build it with the pipeline) and commit its `app/data/<ST>/` folder.
 
 ## Caveats
 

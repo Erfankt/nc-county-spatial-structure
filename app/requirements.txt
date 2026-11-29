@@ -2,3 +2,6 @@ streamlit>=1.51,<2
 pandas>=2.1
 numpy>=1.26
 plotly>=5.24
+requests>=2.31
+shapely>=2.0
+pyshp>=2.3
