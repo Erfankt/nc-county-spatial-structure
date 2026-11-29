@@ -24,35 +24,34 @@ import streamlit as st
 import analysis as an
 import compute
 
-st.set_page_config(page_title="County Spatial Structure", page_icon="\U0001f9ed", layout="wide")
+st.set_page_config(page_title="County Spatial Structure", page_icon=":material/map:", layout="wide")
 
 
-# -------------------------------------------------------------- theme ("Field Atlas")
-# A distinct editorial-cartography look: parchment background, deep pine headings,
-# a clay/terracotta accent, serif display type over a plain sans body. Purely
-# cosmetic -- no functional change to any widget, chart, or data flow below.
+# -------------------------------------------------------------- theme ("Survey sheet")
+# A cool, technical look: pale grey-blue ground, white panels with hairline borders and square corners,
+# IBM Plex Sans for text and Plex Mono for labels and numbers, one cartographic blue accent.
+# Purely cosmetic -- no functional change to any widget, chart, or data flow below.
 _THEME_CSS = """
 <style>
-@import url('https://fonts.googleapis.com/css2?family=Source+Serif+4:opsz,wght@8..60,400;8..60,600;8..60,700&family=Inter:wght@400;500;600;700&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500;600&display=swap');
 
 :root {
-  --fa-ink: #2b2420;
-  --fa-paper: #faf6f0;
-  --fa-paper-deep: #f0e8d9;
-  --fa-pine: #16423c;
-  --fa-pine-light: #2f6659;
-  --fa-clay: #c2410c;
-  --fa-clay-light: #e08a52;
-  --fa-rule: #d8cdb8;
-  --fa-sidebar-text: #f3ede0;
+  --ink: #101c2b;
+  --muted: #5a6877;
+  --ground: #eef2f5;
+  --panel: #ffffff;
+  --line: #c9d2db;
+  --accent: #0a6c9b;
+  --accent-dark: #084f73;
+  --accent-soft: #e3f0f7;
 }
 
-html, body, .stApp { background-color: var(--fa-paper) !important; }
-.stApp, .stApp p, .stApp li, .stApp span, .stApp div { font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif; }
+html, body, .stApp { background-color: var(--ground) !important; }
+.stApp, .stApp p, .stApp li, .stApp span, .stApp div, .stApp label { font-family: 'IBM Plex Sans', -apple-system, BlinkMacSystemFont, sans-serif; }
+.block-container { padding-top: 4rem; max-width: 1240px; }
 
-/* Material icon glyphs (expander chevrons, select/multiselect arrows, etc.) must keep
-   their own icon font -- the broad font-family rule above otherwise turns the glyph
-   ligature into literal text like "arrow_down" stacked on top of the label. */
+/* Material icon glyphs (expander chevrons, select arrows, etc.) must keep their own icon font --
+   the broad font-family rule above otherwise turns the glyph ligature into literal text. */
 [data-testid="stIconMaterial"],
 [class*="material-symbols"],
 [class*="MaterialSymbols"] {
@@ -60,59 +59,46 @@ html, body, .stApp { background-color: var(--fa-paper) !important; }
   font-weight: normal !important;
 }
 
-h1, h2, h3 { font-family: 'Source Serif 4', Georgia, serif !important; color: var(--fa-pine) !important; letter-spacing: -0.01em; }
-[data-testid="stMarkdownContainer"] h3 { border-left: 4px solid var(--fa-clay); padding-left: 0.6rem; margin-top: 0.3rem; }
+h1, h2, h3 { font-family: 'IBM Plex Sans', sans-serif !important; color: var(--ink) !important; letter-spacing: -0.015em; font-weight: 600 !important; }
+[data-testid="stMarkdownContainer"] h3 { font-size: 1.05rem !important; text-transform: none; margin-top: 0.3rem; padding-bottom: 0.35rem; border-bottom: 1px solid var(--line); }
 
-.fa-kicker, .fa-sidebar-kicker {
-  font-family: 'Inter', sans-serif; font-size: 0.72rem; font-weight: 600;
-  letter-spacing: 0.14em; text-transform: uppercase; color: var(--fa-clay); margin-bottom: 0.15rem;
-}
-.fa-sidebar-kicker { color: var(--fa-clay-light); font-size: 0.68rem; }
-.fa-hero h1 { margin: 0 0 0.3rem 0 !important; font-size: 2.05rem !important; line-height: 1.18; }
-.fa-hero p { color: #6b5f4f; font-size: 0.82rem; max-width: 100%; white-space: nowrap; margin: 0 0 0.6rem 0; }
-.fa-hero-rule { height: 3px; width: 64px; background: var(--fa-clay); margin: 0.35rem 0 1.2rem 0; border-radius: 2px; }
-.fa-map-title { font-family: 'Source Serif 4', Georgia, serif; color: var(--fa-pine); font-weight: 600; font-size: 1.05rem; margin: 0 0 0.5rem 0; }
-.fa-controls-kicker { font-family: 'Inter', sans-serif; font-size: 0.7rem; font-weight: 600; letter-spacing: 0.12em; text-transform: uppercase; color: var(--fa-clay); margin: 0 0 0.3rem 0; }
-
-/* ---- Sidebar: dark pine panel, cream text for labels/headings, light cards for inputs ---- */
-[data-testid="stSidebar"] { background-color: var(--fa-pine) !important; }
-[data-testid="stSidebar"] h1, [data-testid="stSidebar"] h2, [data-testid="stSidebar"] h3 { color: var(--fa-sidebar-text) !important; }
-[data-testid="stSidebar"] [data-testid="stMarkdownContainer"] p { color: var(--fa-sidebar-text) !important; }
-[data-testid="stSidebar"] [data-testid="stWidgetLabel"] p,
-[data-testid="stSidebar"] [data-testid="stWidgetLabel"] label { color: var(--fa-sidebar-text) !important; }
-[data-testid="stSidebar"] [data-testid="stCaptionContainer"] { color: #cddbd3 !important; }
-[data-testid="stSidebar"] [data-testid="stRadio"] label,
-[data-testid="stSidebar"] [data-testid="stCheckbox"] label { color: var(--fa-sidebar-text) !important; }
-[data-testid="stSidebar"] hr { border-color: rgba(243,237,224,0.25) !important; }
+.fa-hero { border-bottom: 1px solid var(--ink); padding-bottom: 0.9rem; margin-bottom: 1.1rem; }
+.fa-hero .fa-tag { font-family: 'IBM Plex Mono', monospace; font-size: 0.7rem; font-weight: 500; letter-spacing: 0.08em; text-transform: uppercase; color: var(--accent); margin: 0 0 0.35rem 0; }
+.fa-hero h1 { margin: 0 0 0.35rem 0 !important; font-size: 1.9rem !important; line-height: 1.15; }
+.fa-hero p { color: var(--muted); font-size: 0.85rem; margin: 0; }
+.fa-map-title { font-weight: 600; color: var(--ink); font-size: 0.98rem; margin: 0 0 0.5rem 0; }
+.fa-controls-kicker { font-family: 'IBM Plex Mono', monospace; font-size: 0.68rem; font-weight: 500; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); margin: 0 0 0.3rem 0; }
 
 /* ---- Tabs ---- */
-[data-baseweb="tab-list"] { gap: 1.6rem; border-bottom: 1px solid var(--fa-rule); }
-[data-baseweb="tab"] { font-family: 'Source Serif 4', Georgia, serif; font-size: 1.02rem; }
-[data-baseweb="tab"][aria-selected="true"] { color: var(--fa-clay) !important; font-weight: 600; }
+[data-baseweb="tab-list"] { gap: 1.4rem; border-bottom: 1px solid var(--line); }
+[data-baseweb="tab"] { font-size: 0.95rem; }
+[data-baseweb="tab"][aria-selected="true"] { color: var(--accent) !important; font-weight: 600; }
+[data-baseweb="tab-highlight"] { background-color: var(--accent) !important; }
+
+/* ---- Inputs: square, hairline ---- */
+[data-baseweb="select"] > div, [data-baseweb="input"] > div, [data-baseweb="base-input"] {
+  border-radius: 2px !important; background-color: var(--panel) !important; border-color: var(--line) !important;
+}
+[data-testid="stWidgetLabel"] p { font-size: 0.8rem; color: var(--muted); font-weight: 500; }
 
 /* ---- Buttons ---- */
 .stButton > button, .stDownloadButton > button {
-  background-color: var(--fa-clay); color: #fff8f0; border: 1px solid var(--fa-clay);
-  border-radius: 6px; font-weight: 600;
+  background-color: var(--panel); color: var(--accent-dark); border: 1px solid var(--accent);
+  border-radius: 2px; font-weight: 500; box-shadow: none;
 }
-.stButton > button:hover, .stDownloadButton > button:hover {
-  background-color: var(--fa-clay-light); border-color: var(--fa-clay-light); color: #fff;
-}
-.stButton > button:disabled, .stDownloadButton > button:disabled {
-  background-color: #c9bfa8; border-color: #c9bfa8; color: #fff; opacity: 0.75;
-}
+.stButton > button[kind="primary"] { background-color: var(--accent); color: #fff; }
+.stButton > button:hover, .stDownloadButton > button:hover { background-color: var(--accent-dark); border-color: var(--accent-dark); color: #fff; }
+.stButton > button:disabled, .stDownloadButton > button:disabled { background-color: #d5dbe1; border-color: #d5dbe1; color: #fff; opacity: 0.8; }
 
-/* ---- Expander: a light card regardless of what it sits on ---- */
-[data-testid="stExpander"] { border: 1px solid var(--fa-rule) !important; border-radius: 10px !important; overflow: hidden; }
-
-/* ---- Dataframes / tables ---- */
-[data-testid="stDataFrame"] { border: 1px solid var(--fa-rule); border-radius: 8px; overflow: hidden; }
-
-/* ---- Captions (main area) ---- */
-[data-testid="stCaptionContainer"] { color: #6b5f4f !important; }
-
-/* ---- Code block (pipeline log) ---- */
-.stCodeBlock, pre { border-radius: 8px !important; }
+/* ---- Panels ---- */
+[data-testid="stExpander"] { border: 1px solid var(--line) !important; border-radius: 2px !important; background: var(--panel); overflow: hidden; }
+[data-testid="stAlert"], [data-testid="stAlert"] > div { border-radius: 2px !important; background: var(--panel) !important; background-color: var(--panel) !important; }
+[data-testid="stAlert"] { border: 1px solid var(--line); border-left: 4px solid var(--accent); }
+[data-testid="stAlert"] p { color: var(--ink) !important; }
+[data-testid="stDataFrame"] { border: 1px solid var(--line); border-radius: 2px; overflow: hidden; }
+[data-testid="stCaptionContainer"] { color: var(--muted) !important; }
+hr { border-color: var(--line) !important; }
+.stCodeBlock, pre { border-radius: 2px !important; }
 </style>
 """
 st.markdown(_THEME_CSS, unsafe_allow_html=True)
@@ -122,24 +108,24 @@ st.markdown(_THEME_CSS, unsafe_allow_html=True)
 # are untouched -- this only sets fonts, backgrounds, gridlines, and the default
 # categorical color cycle for charts that don't specify their own colors.
 _FA_COLORWAY = [
-    "#16423c", "#c2410c", "#5b4b8a", "#b08900", "#2f6659", "#8c3b3b",
-    "#3d6e8c", "#7a7a52", "#9a4f96", "#4f7942", "#a65b3a", "#4a5759",
+    "#0a6c9b", "#101c2b", "#7a5195", "#c08a00", "#2a9d8f", "#b5483a",
+    "#5c7c99", "#8a8d5a", "#a35c9a", "#4f7942", "#d0743c", "#4a5a68",
 ]
-pio.templates["fieldatlas"] = go.layout.Template(
+pio.templates["surveysheet"] = go.layout.Template(
     layout=go.Layout(
-        font=dict(family="Inter, -apple-system, sans-serif", color="#2b2420", size=13),
-        title=dict(font=dict(family="Source Serif 4, Georgia, serif", color="#16423c", size=16)),
+        font=dict(family="IBM Plex Sans, -apple-system, sans-serif", color="#101c2b", size=13),
+        title=dict(font=dict(family="IBM Plex Sans, sans-serif", color="#101c2b", size=16)),
         paper_bgcolor="rgba(0,0,0,0)",
         plot_bgcolor="rgba(0,0,0,0)",
         colorway=_FA_COLORWAY,
-        xaxis=dict(gridcolor="#e7ddc9", linecolor="#d8cdb8", zerolinecolor="#d8cdb8"),
-        yaxis=dict(gridcolor="#e7ddc9", linecolor="#d8cdb8", zerolinecolor="#d8cdb8"),
+        xaxis=dict(gridcolor="#dbe2e9", linecolor="#c9d2db", zerolinecolor="#c9d2db"),
+        yaxis=dict(gridcolor="#dbe2e9", linecolor="#c9d2db", zerolinecolor="#c9d2db"),
         legend=dict(bgcolor="rgba(0,0,0,0)"),
-        hoverlabel=dict(bgcolor="#faf6f0", bordercolor="#c2410c",
-                        font=dict(color="#2b2420", family="Inter, sans-serif")),
+        hoverlabel=dict(bgcolor="#ffffff", bordercolor="#0a6c9b",
+                        font=dict(color="#101c2b", family="IBM Plex Sans, sans-serif")),
     )
 )
-pio.templates.default = "fieldatlas"
+pio.templates.default = "surveysheet"
 
 
 # ------------------------------------------------------------------ data
@@ -245,6 +231,7 @@ def key_input(where: str) -> None:
         help="A free key from api.census.gov/data/key_signup.html. It is used only for your request, kept in "
              "your browser session, and never saved.",
         placeholder="Paste your key; leave empty to try without one",
+        value=st.session_state.get("census_key_input", ""),
         on_change=lambda: st.session_state.__setitem__("census_key_input",
                                                        st.session_state.get(f"census_key_input_{where}", "")))
     st.caption("Free at [api.census.gov/data/key_signup.html](https://api.census.gov/data/key_signup.html). "
@@ -296,9 +283,9 @@ def show_hero(title: str, subtitle: str) -> None:
     hero.markdown(
         f"""
         <div class="fa-hero">
+          <div class="fa-tag">County spatial structure &middot; ACS 5-year estimates</div>
           <h1>{title}</h1>
           <p>{subtitle}</p>
-          <div class="fa-hero-rule"></div>
         </div>
         """,
         unsafe_allow_html=True,
@@ -314,7 +301,7 @@ if st.session_state.get("state") not in ALL_STATES:
 # ------------------------------------------------------------ map explorer
 with tab_map:
     st.markdown('<div class="fa-controls-kicker">Map controls</div>', unsafe_allow_html=True)
-    c0, c1, c2, c3 = st.columns([1.8, 2.1, 2, 2.9])
+    c0, c1, c2, c3 = st.columns([2.3, 2.1, 2, 2.9])
     with c0:
         state = st.selectbox(
             "State", ALL_STATES, key="state",
@@ -322,8 +309,8 @@ with tab_map:
 
     if state not in STATES:
         state_name, unit = an.STATE_NAMES[state], an.county_term(state)
-        show_hero(f"Where do {state_name} {unit} cluster?",
-                  "Not calculated yet: the app can retrieve the data and calculate it now.")
+        show_hero("Where do counties cluster?",
+                  f"{state_name}: not calculated yet. The app can retrieve the data and calculate it now.")
         st.info(
             f"{state_name} has no results yet. The app can download its American Community Survey estimates and "
             "county boundaries from the U.S. Census Bureau and run the same analysis as for the other states: "
@@ -376,11 +363,11 @@ with tab_map:
 
     # A state with too few counties for cluster tests gets a title that does not promise any.
     if D["full"]:
-        hero_title = f"Where do {state_name} {unit} cluster?"
-        hero_sub = "Spatial autocorrelation of county socioeconomic indicators, with multiple-testing correction."
+        hero_title = "Where do counties cluster?"
+        hero_sub = f"{state_name}. Spatial autocorrelation of county socioeconomic indicators, with multiple-testing correction."
     else:
-        hero_title = f"{state_name}: county indicators"
-        hero_sub = "County socioeconomic indicators from the American Community Survey, with margins of error."
+        hero_title = "County indicators"
+        hero_sub = f"{state_name}. County socioeconomic indicators from the American Community Survey, with margins of error."
     show_hero(hero_title, hero_sub)
 
     if D["full"]:

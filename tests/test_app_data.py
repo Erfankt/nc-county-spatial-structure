@@ -225,10 +225,10 @@ def test_app_runs_for_every_state_and_selection():
         widget("selectbox", "State").set_value(state).run()
         assert not at.exception, (state, [e.value for e in at.exception])
         meta = an.read_meta(an.state_dir(state))
-        # the title names the state, and promises clusters only where cluster tests were run
+        # the title is generic (the state is in the subtitle) and promises clusters only where cluster tests were run
         values_only = meta.get("analysis", "full") == "values_only"
-        title = f"{an.STATE_NAMES[state]}: county indicators" if values_only else f"Where do {an.STATE_NAMES[state]}"
-        assert any(title in m.value for m in at.markdown), state
+        title = "County indicators" if values_only else "Where do counties cluster?"
+        assert any(title in m.value and an.STATE_NAMES[state] in m.value for m in at.markdown), state
         names = [i["name"] for i in meta["indicators"]]
         for indicator in (names[0], names[-1]):
             widget("selectbox", "Indicator").set_value(indicator).run()
