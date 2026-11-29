@@ -225,13 +225,30 @@ ALL_STATES = sorted(an.STATE_NAMES, key=an.STATE_NAMES.get)
 
 # --------------------------------------- retrieve and calculate a state (runs on the server)
 def _census_key() -> str | None:
-    """The app owner's Census API key, from the Streamlit secrets; visitors never see it.
-    Without one the Census API still answers, but only a limited number of requests per day."""
+    """The key the visitor typed in, else (optionally) one from the Streamlit secrets. The visitor's key is
+    kept only in their own browser session: never stored, logged or written to the results.
+    Without any key the Census API still answers, but only a limited number of requests per day."""
+    typed = (st.session_state.get("census_key_input") or "").strip().strip("\"'")
+    if typed:
+        return typed
     try:
         key = st.secrets.get("CENSUS_API_KEY")
     except Exception:                     # no secrets configured
         key = None
     return key or os.environ.get("CENSUS_API_KEY") or None
+
+
+def key_input(where: str) -> None:
+    """Field for the visitor's own Census API key."""
+    st.text_input(
+        "Your Census API key (optional)", type="password", key=f"census_key_input_{where}",
+        help="A free key from api.census.gov/data/key_signup.html. It is used only for your request, kept in "
+             "your browser session, and never saved.",
+        placeholder="Paste your key; leave empty to try without one",
+        on_change=lambda: st.session_state.__setitem__("census_key_input",
+                                                       st.session_state.get(f"census_key_input_{where}", "")))
+    st.caption("Free at [api.census.gov/data/key_signup.html](https://api.census.gov/data/key_signup.html). "
+               "Without a key the Census Bureau limits the number of requests per day.")
 
 
 @st.cache_resource
@@ -314,6 +331,7 @@ with tab_map:
             "grades. It takes about a minute, more for states with many counties. The results are then kept on "
             "this server, for every visitor."
         )
+        key_input("new")
         if st.button(f"Retrieve and calculate {state_name}", type="primary"):
             calculate(state)
         st.stop()
@@ -412,6 +430,7 @@ with tab_map:
                                file_name=f"{state}_county_spatial_structure.zip", mime="application/zip")
         else:
             st.caption("These results come from the project's R pipeline and are stored in the repository.")
+        key_input("re")
         if st.button(f"Recalculate {state_name} from the Census API"):
             calculate(state)
     st.divider()

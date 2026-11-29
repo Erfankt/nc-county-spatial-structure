@@ -163,8 +163,8 @@ class Http:
                 time.sleep(5 * (i + 1))
                 continue
             if data is None and "key" in text.lower():
-                raise BuildError("The Census API did not accept the API key. The app owner can check the "
-                                 "CENSUS_API_KEY secret.")
+                raise BuildError("The Census API did not accept the API key. Check that it was copied in full "
+                                 "and that you activated it with the link in the Census Bureau's email.")
             raise BuildError(f"The Census API answered with an error: {text}")
         raise BuildError("The Census API kept failing; please try again in a few minutes.")
 

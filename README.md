@@ -41,7 +41,7 @@ Or double-click `start_app.bat` (Windows) / `start_app.command` (macOS). States 
 
 The deterministic results are identical to the R pipeline: on the real North Carolina data, the neighbour lists, local Moran's I, the analytic-test labels and global Moran's I all match R/spdep (differences below 1e-13), and on ten test states with islands, county changes and suppressed estimates the indicators, boundaries and neighbours match exactly. Permutation p-values come from a different random-number generator, so cluster labels can differ for counties right at the significance cutoff (99.5% of North Carolina's county-indicator-window labels agree). To keep it fast, the stability check is run only for the counties whose grade it can decide (FDR-significant with the same label under the analytic test). The app does not fit the regression models or compute the correlogram.
 
-The app uses the owner's Census API key from the Streamlit secrets. Without a key the Census API still answers, but only a limited number of requests per day from one address.
+Each visitor can paste their own free Census API key into the app (used only for that request and never saved). Without a key the Census API still answers, but only a limited number of requests per day from one address; an optional `CENSUS_API_KEY` in the Streamlit secrets serves as the default.
 
 ### Build or rebuild a state (R 4.1+)
 
@@ -132,7 +132,7 @@ The app is self-contained and uses only public Census-derived data, so it can be
 1. Push this repository to GitHub.
 2. Go to <https://share.streamlit.io>, choose **New app**, select the repository and branch, and set the main file path to `app/streamlit_app.py`.
 3. Streamlit Community Cloud installs `app/requirements.txt` automatically.
-4. In the app's **Settings → Secrets**, add your Census API key as `CENSUS_API_KEY = "your-key"`. It stays on the server; visitors never see it, and it is not in the repository.
+4. Optional: in the app's **Settings → Secrets**, add a default Census API key as `CENSUS_API_KEY = "your-key"`. It stays on the server and is not in the repository. Visitors can always type their own key in the app, which takes precedence.
 
 The deployed app has no R. States are calculated in the app on request; to make a state permanent, download it from the app (or build it with the pipeline) and commit its `app/data/<ST>/` folder.
 
