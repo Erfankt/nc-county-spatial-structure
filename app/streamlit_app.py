@@ -90,6 +90,16 @@ h1, h2, h3 { font-family: 'IBM Plex Sans', sans-serif !important; color: var(--i
 .stButton > button:hover, .stDownloadButton > button:hover { background-color: var(--accent-dark); border-color: var(--accent-dark); color: #fff; }
 .stButton > button:disabled, .stDownloadButton > button:disabled { background-color: #d5dbe1; border-color: #d5dbe1; color: #fff; opacity: 0.8; }
 
+
+/* ---- Map switches: a small card laid over the top-left corner of the map ---- */
+div:has(> .st-key-maptoggles) { position: relative; height: 0; min-height: 0; margin: 0; padding: 0; }
+.st-key-maptoggles {
+  position: absolute; z-index: 20; width: 190px; top: calc(1rem + 10px); left: 10px; gap: 4px !important;
+}
+.st-key-maptoggles [data-testid="stElementContainer"] { width: 190px; }
+.st-key-maptoggles label { background: rgba(255,255,255,0.94); padding: 0.25rem 0.6rem; border: 1px solid var(--line); border-radius: 2px; width: 100%; }
+.st-key-maptoggles [data-testid="stWidgetLabel"] p { color: var(--ink); font-size: 0.8rem; }
+
 /* ---- Panels ---- */
 [data-testid="stExpander"] { border: 1px solid var(--line) !important; border-radius: 2px !important; background: var(--panel); overflow: hidden; }
 [data-testid="stAlert"], [data-testid="stAlert"] > div { border-radius: 2px !important; background: var(--panel) !important; background-color: var(--panel) !important; }
@@ -387,12 +397,6 @@ with tab_map:
         view_help = "**Values** \u2014 the raw indicator value itself, shaded continuously."
     with c3:
         view = st.radio("Map shows", view_opts, horizontal=True, help=view_help)
-    t0, t1, _t2 = st.columns([2.3, 2.1, 4.9])
-    with t0:
-        satellite = st.toggle("Satellite imagery", key="satellite")
-    with t1:
-        show_states = st.toggle("U.S. states in background", key="show_states")
-    fill = 0.55 if satellite else 0.85          # see the imagery through the counties
 
     # A state with too few counties for cluster tests gets a title that does not promise any.
     show_hero("Where do counties cluster?" if D["full"] else "County indicators")
@@ -474,6 +478,14 @@ with tab_map:
     map_kwargs = dict(geojson=W["geo"], locations="GEOID", featureidkey="properties.GEOID",
                       hover_name="NAME", map_style="white-bg", center=W["centre"], zoom=W["zoom"])
 
+    # The map's own switches sit on top of the map (see the .st-key-maptoggles style), so they are created
+    # right before the chart and read before the figure is built.
+    st.markdown(f'<div class="fa-map-title">{LABEL[indicator]}, {window(year)}</div>', unsafe_allow_html=True)
+    with st.container(key="maptoggles"):
+        satellite = st.toggle("Satellite imagery", key="satellite")
+        show_states = st.toggle("U.S. states", key="show_states")
+    fill = 0.55 if satellite else 0.85          # see the imagery through the counties
+
     if view == "Evidence grade" and D["evidence"] is not None:
         ev = D["evidence"][(D["evidence"]["indicator"] == indicator) & (D["evidence"]["year"] == year)][
             ["GEOID", "grade"]].copy()
@@ -501,7 +513,6 @@ with tab_map:
                       legend=dict(orientation="h", yanchor="top", y=-0.02, x=0))
     fig.update_layout(**map_layout)
     apply_basemap(fig, satellite, show_states)
-    st.markdown(f'<div class="fa-map-title">{LABEL[indicator]}, {window(year)}</div>', unsafe_allow_html=True)
     st.plotly_chart(fig, width="stretch")
 
     if D["full"] and W["nb"] is not None:
