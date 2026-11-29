@@ -279,13 +279,12 @@ hero = st.container()
 (tab_map,) = st.tabs(["Map explorer"])
 
 
-def show_hero(title: str, subtitle: str) -> None:
+def show_hero(title: str) -> None:
     hero.markdown(
         f"""
         <div class="fa-hero">
           <div class="fa-tag">County spatial structure &middot; ACS 5-year estimates</div>
           <h1>{title}</h1>
-          <p>{subtitle}</p>
         </div>
         """,
         unsafe_allow_html=True,
@@ -309,8 +308,7 @@ with tab_map:
 
     if state not in STATES:
         state_name, unit = an.STATE_NAMES[state], an.county_term(state)
-        show_hero("Where do counties cluster?",
-                  f"{state_name}: not calculated yet. The app can retrieve the data and calculate it now.")
+        show_hero("Where do counties cluster?")
         st.info(
             f"{state_name} has no results yet. The app can download its American Community Survey estimates and "
             "county boundaries from the U.S. Census Bureau and run the same analysis as for the other states: "
@@ -360,13 +358,7 @@ with tab_map:
         view = st.radio("Map shows", view_opts, horizontal=True, help=view_help)
 
     # A state with too few counties for cluster tests gets a title that does not promise any.
-    if D["full"]:
-        hero_title = "Where do counties cluster?"
-        hero_sub = f"{state_name}. Spatial autocorrelation of county socioeconomic indicators, with multiple-testing correction."
-    else:
-        hero_title = "County indicators"
-        hero_sub = f"{state_name}. County socioeconomic indicators from the American Community Survey, with margins of error."
-    show_hero(hero_title, hero_sub)
+    show_hero("Where do counties cluster?" if D["full"] else "County indicators")
 
     if D["full"]:
         st.caption(
